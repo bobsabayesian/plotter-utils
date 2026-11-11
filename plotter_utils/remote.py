@@ -69,7 +69,7 @@ class RemoteControl:
     """
 
     def __init__(self, profile, connection, file=None, optimize=True, tick_length="2mm",
-                 allow_laser=False, save_path=None):
+                 allow_laser=False, save_path=None, token=None):
         self.profile = profile
         self.conn = connection
         self.file = file
@@ -78,7 +78,7 @@ class RemoteControl:
         self.allow_laser = allow_laser
         self.save_path = save_path
 
-        self.token = secrets.token_urlsafe(8)
+        self.token = _check_token(token) if token else secrets.token_urlsafe(8)
         self.lock = threading.Lock()  # held while a job or command is using the machine
         self.pen_z = profile.pen_up_z
         self.pos = None  # estimated (x, y) mm from zero; None until set_zero
@@ -635,8 +635,17 @@ def _lan_ip():
         s.close()
 
 
+def _check_token(token):
+    """A fixed token goes into the page's URL, so it must be URL-safe and not trivially short."""
+    token = str(token)
+    if len(token) < 6 or not re.fullmatch(r"[A-Za-z0-9_.~-]+", token):
+        raise ValueError("token must be at least 6 characters of letters, digits, '-', '_', '.' or '~' "
+                         "(it is part of the page's URL)")
+    return token
+
+
 def serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000, optimize=True,
-                 tick_length="2mm", allow_laser=False, save_path=None, show_qr=True):
+                 tick_length="2mm", allow_laser=False, save_path=None, show_qr=True, token=None):
     """
     Starts the tablet control page on a background thread and returns the
     RemoteControl (call .shutdown() to stop it, .set_file(path) to change the file).
@@ -645,6 +654,10 @@ def serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000,
     try the whole page with no plotter. The URL contains a random token, which is the
     only access control: anyone on your network who has the link can move the machine,
     and traffic is plain HTTP. Use it on a trusted home network only.
+
+    token  use this token instead of a new random one, so the link (and the tablet's
+           bookmark) stays the same across restarts. At least 6 URL-safe characters;
+           a fixed token is only as safe as it is hard to guess.
     """
     conn = connection if connection is not None else connect(profile)
     if profile.test_mode and not getattr(conn, "simulated", False):
@@ -654,7 +667,7 @@ def serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000,
     while _ACTIVE:
         _ACTIVE.pop().shutdown()
 
-    remote = RemoteControl(profile, conn, file, optimize, tick_length, allow_laser, save_path)
+    remote = RemoteControl(profile, conn, file, optimize, tick_length, allow_laser, save_path, token)
     try:
         remote.start(host, port)
     except OSError as e:

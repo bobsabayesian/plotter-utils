@@ -326,6 +326,7 @@ G00 X0 Y0
 | `find_ports()` | Likely USB serial devices `(device, description)`. |
 | `resolve_port(port)` | `(device, note)`: the port as given if it exists, else the only attached USB serial device (with a note), else a clear error. Never guesses between several. `connect()` uses it. |
 | `read_gcode(file)`, `clean_gcode_line(l)` | Load a file, stripping `;` and `( )` comments and blank lines. |
+| `download_file(url, folder_name=".", file_name=None, timeout=30)` | Download an http(s) file (e.g. an SVG) and return its absolute path. Named from the URL if `file_name` is omitted; written atomically. |
 | `check_gcode(file)` | Dry summary: line count, laser/spindle use (`M3`/`M4`), XY extents. |
 | `connect(profile)` | The connection factory: `SimulatedConnection` when `profile.test_mode`, else `GrblConnection`. |
 | `SimulatedConnection()` | Hardware-free stand-in with the same methods; records lines in `.sent`. |
@@ -378,7 +379,7 @@ The per-layer sequence from `build_layer_job`:
 
 | Name | Description |
 |---|---|
-| `serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000, optimize=True, tick_length="2mm", allow_laser=False, save_path=None)` | Start the tablet page on a background thread; returns a `RemoteControl`. Uses a simulated connection in test mode. |
+| `serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000, optimize=True, tick_length="2mm", allow_laser=False, save_path=None, show_qr=True, token=None)` | Start the tablet page on a background thread; returns a `RemoteControl`. Uses a simulated connection in test mode. |
 | `qr_svg(text)` | A QR code as an SVG string. |
 | `RemoteControl` | `.url()`, `.qr()`, `.set_batch(items, sheet_mm, ...)`, `.select_layer(id_or_"all")`, `.set_tick(mm)`, `.seen()`, `.set_file(path)`, `.stop()` (emergency), `.shutdown()`; its actions mirror the page buttons. |
 
@@ -542,7 +543,7 @@ Safeguards built in:
 
 - **Token.** The URL carries a random token; every request needs it. That is the only access control,
   and traffic is plain HTTP, so use it on a trusted home network only. Anyone with the link can move
-  the machine. Restarting `serve_remote` makes a new token.
+  the machine. Restarting `serve_remote` makes a new token, unless you pass your own: `serve_remote(profile, token="my-fixed-token")` (6+ letters, digits, `-_.~`) keeps the link, and the tablet's bookmark, the same.
 - **Order of operations.** Plotting and registration are refused until zero is set; moving needs the
   pen up; one job runs at a time (a second tap is rejected); only STOP works during a job.
 - **Limits.** Jogs are capped at 100 mm and, once zero is set and `bed_size_mm` is known, are refused

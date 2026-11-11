@@ -289,3 +289,40 @@ def test_token_file_is_created_private_and_reused(tmp_path, monkeypatch):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert pu.agent._load_token(None, path)[0] == token          # reused
     assert pu.agent._load_token("given", path)[0] == "given"     # an explicit token wins
+
+
+def test_serve_remote_accepts_a_fixed_token(tmp_path):
+    profile = pu.MachineProfile(test_mode=True)
+    remote = pu.serve_remote(profile, host="127.0.0.1", port=0, show_qr=False, token="my-fixed-token")
+    try:
+        assert remote.token == "my-fixed-token" and "token=my-fixed-token" in remote.url()
+    finally:
+        remote.shutdown()
+    for bad in ("short", "has space!", "a/b/c/d/e/f"):
+        with pytest.raises(ValueError, match="token must be"):
+            pu.serve_remote(profile, host="127.0.0.1", port=0, show_qr=False, token=bad)
+
+
+def test_download_file_names_from_the_url_and_leaves_nothing_half_written(tmp_path):
+    import functools
+    import http.server
+
+    src = tmp_path / "srv"
+    src.mkdir()
+    (src / "card one.svg").write_text("<svg/>")
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(src)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        dest = tmp_path / "out" / "nested"
+        path = pu.download_file(f"{base}/card%20one.svg", str(dest))
+        assert path == str(dest / "card one.svg") and open(path).read() == "<svg/>"
+        assert os.path.basename(pu.download_file(f"{base}/card%20one.svg", str(dest), "x.svg")) == "x.svg"
+        with pytest.raises(Exception):
+            pu.download_file(f"{base}/missing.svg", str(dest))
+        assert sorted(os.listdir(dest)) == ["card one.svg", "x.svg"]  # no .part leftovers
+    finally:
+        server.shutdown()
+    with pytest.raises(ValueError, match="http"):
+        pu.download_file("file:///etc/passwd", str(tmp_path))

@@ -14,7 +14,7 @@ pays for vpype, numpy or IPython unless something asks for them.
 import importlib
 
 # Light modules first, so asking for a light name never loads the heavy ones.
-_SUBMODULES = ["gcode_sender", "config", "agent", "agent_client", "gcode", "layers", "optimize",
+_SUBMODULES = ["gcode_sender", "fetch", "config", "agent", "agent_client", "gcode", "layers", "optimize",
                "drawing", "compose", "job", "notebook", "remote"]
 
 
