@@ -197,7 +197,7 @@ def test_one_job_at_a_time_and_stop_ends_it_cleanly(conn, agent):
 
 def test_watchdog_stops_the_job_and_lifts_the_pen_when_contact_is_lost(grbl):
     a = pu.serve_agent(port=grbl.device, host="127.0.0.1", listen_port=0, token=TOKEN, watchdog_s=0.4,
-                       serial_timeout=0.05)
+                       pen_watchdog_s=0.4, serial_timeout=0.05)
     try:
         url = f"http://127.0.0.1:{a.listen_port}"
         grbl.hold.set()
@@ -213,7 +213,7 @@ def test_watchdog_stops_the_job_and_lifts_the_pen_when_contact_is_lost(grbl):
 
 def test_polling_keeps_the_watchdog_quiet(grbl):
     a = pu.serve_agent(port=grbl.device, host="127.0.0.1", listen_port=0, token=TOKEN, watchdog_s=0.5,
-                       serial_timeout=0.05)
+                       pen_watchdog_s=0.5, serial_timeout=0.05)
     try:
         c = pu.RemoteConnection(f"http://127.0.0.1:{a.listen_port}", TOKEN, poll_s=0.05)
         grbl.hold.set()
@@ -326,3 +326,29 @@ def test_download_file_names_from_the_url_and_leaves_nothing_half_written(tmp_pa
         server.shutdown()
     with pytest.raises(ValueError, match="http"):
         pu.download_file("file:///etc/passwd", str(tmp_path))
+
+
+def test_a_pen_job_survives_lost_contact_but_a_laser_job_does_not(grbl):
+    a = pu.serve_agent(port=grbl.device, host="127.0.0.1", listen_port=0, token=TOKEN, watchdog_s=0.4,
+                       serial_timeout=0.05)  # pen_watchdog_s defaults to off
+    try:
+        url = f"http://127.0.0.1:{a.listen_port}"
+
+        def start(lines):
+            body = json.dumps({"lines": lines, "buffered": False}).encode()
+            urllib.request.urlopen(urllib.request.Request(
+                url + "/job", data=body, method="POST", headers={"X-Token": TOKEN})).read()
+
+        grbl.hold.set()
+        start(["G1 X1"] * 3)           # a pen job, and then silence from the client
+        time.sleep(1.5)
+        assert a.busy and 0x18 not in grbl.realtime  # still running, never reset
+        a.stop()
+        assert wait_for(lambda: not a.busy)
+
+        grbl.hold.set()
+        start(["M4 S500", "G1 X1"])   # a laser job: guarded
+        assert wait_for(lambda: a.job["state"] == "stopped", timeout=6)
+        assert "Lost contact" in a.job["message"] and 0x18 in grbl.realtime
+    finally:
+        a.shutdown()

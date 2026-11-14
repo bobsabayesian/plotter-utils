@@ -19,11 +19,17 @@ Protocol: JSON over HTTP, every request carries the token in an X-Token header.
 Dead-man switch: while a job runs the main machine polls /status. If nothing is heard for
 `watchdog_s` seconds the agent stops the job (the reset turns the laser off) and then runs
 the job's abort_lines (the client sends "$X" and a pen-up move).
+
+The switch exists for the laser, so it only guards jobs that switch one on (M3/M4). A pen
+job keeps drawing if the main machine goes quiet (it sleeps, Wi-Fi drops, the notebook
+restarts): stopping a big plot halfway wastes it, and a pen can't hurt anything. Set
+`pen_watchdog_s` (--pen-watchdog) to guard pen jobs as well.
 """
 import argparse
 import hmac
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -38,6 +44,8 @@ from .gcode_sender import GrblConnection, GrblError, GrblStopped, clean_gcode_li
 
 __all__ = ["Agent", "serve_agent"]
 
+LASER_ON = re.compile(r"\bM0?[34](?!\d)", re.I)  # M3 / M4: spindle (laser) on, GRBL's laser mode
+
 PROTOCOL_VERSION = 1
 MAX_BODY_BYTES = 64 * 1024 * 1024
 
@@ -50,11 +58,14 @@ class AgentError(Exception):
 
 
 class Agent:
-    def __init__(self, port="auto", baud=115200, token=None, watchdog_s=20.0, serial_timeout=1.0):
+    def __init__(self, port="auto", baud=115200, token=None, watchdog_s=20.0, serial_timeout=1.0,
+                 pen_watchdog_s=0.0):
         self.port = "" if port in ("", "auto") else port
         self.baud = baud
         self.token = token or secrets.token_urlsafe(16)
-        self.watchdog_s = watchdog_s
+        self.watchdog_s = watchdog_s          # silence allowed during a laser job
+        self.pen_watchdog_s = pen_watchdog_s  # ... during a pen job (0 = never stop it)
+        self.job_watchdog_s = watchdog_s
         self.serial_timeout = serial_timeout
 
         self.conn = None
@@ -133,6 +144,8 @@ class Agent:
                 raise AgentError("A job is already running")
             conn = self._connection()
             self.abort_lines = [str(l) for l in (abort_lines or [])]
+            laser = any(LASER_ON.search(l) for l in lines)
+            self.job_watchdog_s = self.watchdog_s if laser else self.pen_watchdog_s
             self.job = {"id": self.job["id"] + 1, "state": "running", "done": 0, "total": len(lines), "message": ""}
             self._thread = threading.Thread(target=self._run_job, args=(conn, lines, buffered), daemon=True)
             self._thread.start()
@@ -173,12 +186,12 @@ class Agent:
 
     def _watchdog(self):
         while not self._quit.wait(1.0):
-            if self.busy and self.watchdog_s > 0 and time.monotonic() - self.last_seen > self.watchdog_s:
+            if self.busy and self.job_watchdog_s > 0 and time.monotonic() - self.last_seen > self.job_watchdog_s:
                 self._trip()
 
     def _trip(self):
         """Lost contact mid-job: stop, then run the client's abort lines (unlock, raise the pen)."""
-        self.job["watchdog_message"] = (f"Lost contact with the main machine for {self.watchdog_s:g} s: "
+        self.job["watchdog_message"] = (f"Lost contact with the main machine for {self.job_watchdog_s:g} s: "
                                         f"job stopped and pen lifted")
         print(self.job["watchdog_message"], flush=True)
         try:
@@ -303,12 +316,12 @@ def _load_token(token, token_file):
 
 
 def serve_agent(port="auto", baud=115200, host="0.0.0.0", listen_port=8765, token=None, watchdog_s=20.0,
-                serial_timeout=1.0):
+                serial_timeout=1.0, pen_watchdog_s=0.0):
     """
     Starts an Agent on a background thread and returns it (call .shutdown() to stop). The
     command line (python -m plotter_utils.agent) is this plus a wait loop and a token file.
     """
-    return Agent(port, baud, token, watchdog_s, serial_timeout).start(host, listen_port)
+    return Agent(port, baud, token, watchdog_s, serial_timeout, pen_watchdog_s).start(host, listen_port)
 
 
 def main(argv=None):
@@ -320,18 +333,22 @@ def main(argv=None):
     ap.add_argument("--token", help="shared secret; default: $PLOTTER_AGENT_TOKEN or the token file")
     ap.add_argument("--token-file", default="~/.plotter_agent_token")
     ap.add_argument("--watchdog", type=float, default=20.0,
-                    help="seconds without contact before a running job is stopped (0 turns it off)")
+                    help="seconds without contact before a running LASER job is stopped (0 turns it off)")
+    ap.add_argument("--pen-watchdog", type=float, default=0.0,
+                    help="the same for pen jobs; 0 (default) lets a pen plot finish on its own")
     ap.add_argument("--serial-timeout", type=float, default=1.0)
     args = ap.parse_args(argv)
 
     token, where = _load_token(args.token, args.token_file)
-    agent = serve_agent(args.port, args.baud, args.host, args.listen_port, token, args.watchdog, args.serial_timeout)
+    agent = serve_agent(args.port, args.baud, args.host, args.listen_port, token, args.watchdog, args.serial_timeout,
+                       args.pen_watchdog)
     print(f"plotter-agent listening on http://{_lan_ip()}:{agent.listen_port}", flush=True)
     if "just created" in where:  # shown once; after that it stays in the file instead of the system log
         print(f"  token: {token}   (new; saved in {where.replace(' (just created)', '')})", flush=True)
     else:
         print(f"  token: read from {where}", flush=True)
-    print(f"  watchdog: {'off' if args.watchdog <= 0 else f'{args.watchdog:g} s'}", flush=True)
+    show = lambda v: "off" if v <= 0 else f"{v:g} s"
+    print(f"  watchdog: laser jobs {show(args.watchdog)}, pen jobs {show(args.pen_watchdog)}", flush=True)
     try:
         agent._connection()  # open the port now so problems show up at startup; retried per request if it fails
     except AgentError as e:

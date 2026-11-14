@@ -278,7 +278,7 @@ Custom page sizes are `"WIDTHxHEIGHT[unit]"` with no spaces; units `in, cm, mm, 
 | Name | Description |
 |---|---|
 | `python -m plotter_utils.agent` / `plotter-agent` | The agent process for the machine on the plotter's USB port (needs only `pyserial`). |
-| `serve_agent(port, baud, host, listen_port, token, watchdog_s, serial_timeout)` | Starts an `Agent` on a background thread and returns it (`.shutdown()` stops it). |
+| `serve_agent(port, baud, host, listen_port, token, watchdog_s, serial_timeout, pen_watchdog_s)` | Starts an `Agent` on a background thread and returns it (`.shutdown()` stops it). |
 | `RemoteConnection(url, token, timeout, poll_s, lost_after_s, abort_lines)` | `GrblConnection`'s methods, carried out through an agent. `connect(profile)` builds one when `profile.agent_url` is set. |
 
 ### `plotter_utils.compose`
@@ -730,7 +730,7 @@ methods as `GrblConnection`, so the pipeline, the job runner and the tablet page
    ```
    It prints its address and, the first time, a token (saved to `~/.plotter_agent_token`, readable only
    by you). Options: `--port` (default `auto`: the only USB serial device, else say which),
-   `--listen-port 8765`, `--watchdog 20`, `--token` / `$PLOTTER_AGENT_TOKEN`.
+   `--listen-port 8765`, `--watchdog 20` (laser jobs), `--pen-watchdog 0` (pen jobs; 0 = never stop one), `--token` / `$PLOTTER_AGENT_TOKEN`.
 4. **Point the main machine at it.** In the notebook:
    ```python
    profile = pu.MachineProfile(test_mode=False,
@@ -762,7 +762,7 @@ methods as `GrblConnection`, so the pipeline, the job runner and the tablet page
 | Short commands (pen moves, jog, set zero) | Complete inside one request, so they feel instant. |
 | STOP | One message: feed hold + reset on the agent. The running `send_lines` raises `GrblStopped`. Works any time, even mid-job. |
 | One job at a time | A second job, or a single command while a job runs, is refused with a clear message. |
-| Main machine disappears mid-job (**watchdog**) | The main side polls the agent while a job runs. If nothing is heard for `--watchdog` seconds (default 20) the agent stops the job (the reset turns the laser off), then runs the connection's abort lines (`$X`, then a pen-up move) so the pen isn't left on the paper. `--watchdog 0` turns it off. |
+| Main machine disappears mid-job (**watchdog**) | The main side polls the agent while a job runs. A **pen** job keeps drawing to the end on its own: stopping a big plot halfway wastes it, and a pen can't hurt anything. A **laser** job (one containing `M3`/`M4`) is guarded: if nothing is heard for `--watchdog` seconds (default 20) the agent stops it (the reset turns the laser off), then runs the connection's abort lines (`$X`, then a pen-up move). `--watchdog 0` turns the laser guard off; `--pen-watchdog N` guards pen jobs too. |
 | Agent restarted or crashed mid-job | The job is lost. A clean stop (`systemctl stop`) stops the controller first; a hard crash can't, so check the pen and re-zero. |
 | Plotter unplugged or replugged | The agent drops the dead port and reopens it on the next request (the port number may change; `auto` finds it). |
 | Wrong or missing token | `RemoteConnection` raises a clear error naming `agent_token` / `PLOTTER_AGENT_TOKEN`. |
