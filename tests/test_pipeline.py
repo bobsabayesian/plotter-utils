@@ -419,6 +419,21 @@ def test_remote_all_layers_plots_everything_and_a_finished_layer_advances_the_pi
     assert state["layer"] == layers[1]["id"] and "Swap to the Black pen" in state["message"]
 
 
+def test_remote_marks_plotted_layers_done_until_a_new_file(remote, art):
+    layers = remote.call("/api/state")[1]["layers"]
+    assert remote.call("/api/state")[1]["layers_done"] == []
+    remote.call("/api/zero", {})
+    remote.call("/api/plot", {})
+    remote.wait_idle()
+    assert remote.call("/api/state")[1]["layers_done"] == [layers[0]["id"]]
+    remote.call("/api/layer", {"layer": "all"})
+    remote.call("/api/plot", {})
+    remote.wait_idle()
+    assert remote.call("/api/state")[1]["layers_done"] == sorted(l["id"] for l in layers)
+    remote.set_file(art)
+    assert remote.call("/api/state")[1]["layers_done"] == []
+
+
 def test_remote_layer_errors(remote):
     assert remote.call("/api/layer", {"layer": 999})[0] == 409
     remote.call("/api/zero", {})
@@ -718,6 +733,16 @@ def test_remote_unlock(remote):
     remote.wait_idle()
 
 
+def test_remote_needs_unlock_after_stop_until_unlocked(remote):
+    assert remote.call("/api/state")[1]["needs_unlock"] is False
+    remote.call("/api/zero", {})
+    remote.call("/api/plot", {"delay": 5})
+    assert remote.call("/api/stop", {})[1]["needs_unlock"] is False  # cancelled in the countdown: nothing moved
+    remote.wait_idle()
+    assert remote.call("/api/stop", {})[1]["needs_unlock"] is True
+    assert remote.call("/api/unlock", {})[1]["needs_unlock"] is False
+
+
 def test_remote_locked_controller_error_says_to_press_unlock(art):
     class Locked(pu.SimulatedConnection):
         def send_lines(self, lines, buffered=True, on_progress=None):
@@ -730,6 +755,7 @@ def test_remote_locked_controller_error_says_to_press_unlock(art):
             urllib.request.urlopen(req)
         body = json.loads(e.value.read())
         assert e.value.code == 409 and "Press Unlock" in body["error"] and "locked" in body["error"]
+        assert r.state()["needs_unlock"] is True
     finally:
         r.shutdown()
 

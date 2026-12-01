@@ -93,10 +93,12 @@ class RemoteControl:
         self.art_mm = None       # (width, height) mm of the drawn paths, after rotation
         self.layers = []         # LayerSummary list for the loaded SVG
         self.layer_sel = "all"   # a layer id, or "all"
+        self.layers_done = set()  # layer ids plotted since the file was loaded
         self._load_layers()
         self.requests = collections.deque(maxlen=50)  # recent (time, client ip, path, user agent)
         self.cancel = threading.Event()
         self.counting = False  # True during the start delay, before the machine has moved
+        self.needs_unlock = False  # True after a STOP or alarm, until unlock() succeeds
 
     # ---- state -------------------------------------------------------------
 
@@ -116,6 +118,7 @@ class RemoteControl:
             "layer": self.layer_sel, "rotation": self.rotation,
             "paper_mm": self.paper, "art_mm": self.art_mm,
             "z_range": Z_RANGE, "start_delay_s": self.profile.start_delay_s,
+            "needs_unlock": self.needs_unlock, "layers_done": sorted(self.layers_done),
         }
 
     def _paper_from_file(self):
@@ -139,6 +142,7 @@ class RemoteControl:
         self.placements = []
         self.rotation = 0
         self.paper = self._paper_from_file()
+        self.layers_done = set()
         self._load_layers()
         self.message = f"File set: {os.path.basename(path)}"
 
@@ -342,6 +346,7 @@ class RemoteControl:
     def unlock(self):
         """Clears the controller's alarm lock ($X), e.g. after STOP. Position is still unknown."""
         self._run("unlock", ["$X"])
+        self.needs_unlock = False
         self.message = ("Unlocked. Raise the pen, jog to the paper's corner and set zero again."
                         if self.pos is None else "Unlocked.")
 
@@ -419,7 +424,14 @@ class RemoteControl:
             if self.layer_sel != "all":
                 layer = next(l for l in self.layers if l.id == self.layer_sel)
                 name = f"{name} / {layer.name} ({layer.pen})"
-                advance = self._next_layer_after(layer.id)
+                nxt = self._next_layer_after(layer.id)
+
+                def advance(lid=layer.id, nxt=nxt):
+                    self.layers_done.add(lid)
+                    if nxt:
+                        nxt()
+            else:
+                advance = lambda: self.layers_done.update(l.id for l in self.layers)
             if self.rotation:
                 name += f" (rotated {self.rotation}°)"
             if self.optimize:
@@ -475,6 +487,8 @@ class RemoteControl:
                 self.pos, self.pen_z = None, self.profile.pen_up_z
             except Exception as e:  # a controller error or alarm
                 self.pos, self.pen_z = None, self.profile.pen_up_z
+                if _is_lock(e):
+                    self.needs_unlock = True
                 self.message = f"Plot failed: {e}. Position lost; set zero again."
             finally:
                 self._release()
@@ -488,6 +502,7 @@ class RemoteControl:
             self.message = "Cancelled before the plot started."
             return
         self.pos = None
+        self.needs_unlock = True  # a stop mid-move usually leaves GRBL in ALARM:3
         self.message = ("STOPPED. Position lost. If moves are refused, press Unlock; then raise the pen, "
                         "jog to the paper's corner and set zero again.")
         self.conn.stop()
@@ -570,6 +585,8 @@ class RemoteControl:
                     remote.message = str(e)
                     self._send(409, {"error": str(e)})
                 except GrblError as e:  # the controller refused a command
+                    if _is_lock(e):
+                        remote.needs_unlock = True
                     text = str(e) + (" Press Unlock." if "error:9" in str(e) else "")
                     remote.message = text
                     self._send(409, {"error": text})
@@ -622,6 +639,12 @@ class RemoteControl:
         if self.httpd:
             self.httpd.shutdown()
             self.httpd.server_close()
+
+
+def _is_lock(err):
+    """True when a controller error means GRBL is alarmed/locked and needs $X."""
+    text = str(err)
+    return "ALARM" in text or "error:9" in text
 
 
 def _lan_ip():
@@ -706,7 +729,6 @@ button{font:inherit;min-height:48px;padding:0 16px;border-radius:11px;border:1px
 button:active{filter:brightness(.9)}button:disabled{opacity:.4}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}
-input[type=range]{width:100%;height:44px}
 .kv{color:var(--mute);font-size:15px;margin:6px 0}.kv b{color:var(--ink)}
 #msg{font-weight:600}#bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-top:8px}
 #bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
@@ -714,38 +736,86 @@ input[type=range]{width:100%;height:44px}
 .steps button{flex:1}.steps button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 img{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;margin-top:8px}
 #stop{position:fixed;left:16px;right:16px;bottom:max(16px,env(safe-area-inset-bottom));min-height:64px;font-size:20px;font-weight:700;background:var(--stop);border-color:var(--stop);color:#fff;z-index:9}
+nav.tabs{display:flex;gap:6px;background:var(--line);padding:4px;border-radius:12px;margin:6px 0 2px}
+nav.tabs button{flex:1;min-height:40px;border:0;background:transparent;font-weight:600;color:var(--mute)}
+nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.15)}
+.big button{min-height:64px;font-size:19px;font-weight:600}
+.row button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+#alarm{border-color:var(--warn)}#alarm h2{color:var(--warn)}
+#unlockmain{width:100%;background:var(--warn);border-color:var(--warn);color:#fff;font-weight:600}
+.layers{display:flex;flex-direction:column;gap:8px}
+.layers button{display:flex;align-items:center;gap:12px;text-align:left;min-height:56px;padding:6px 12px}
+.layers button.on{border:2px solid var(--accent)}
+.layers .sw{flex:0 0 26px;height:26px;border-radius:50%;border:1px solid var(--line)}
+.layers .nm{flex:1;line-height:1.25}.layers .nm small{display:block;color:var(--mute);font-size:14px}
+.layers .ck{flex:0 0 auto;color:var(--ok);font-weight:700}
+.znow{font-size:28px;font-weight:700;text-align:center;margin:4px 0 8px}
+#notes:empty{display:none}#notes{color:var(--warn)}
 </style></head><body>
 <header><h1>Plotter Remote</h1><span id="mode" class="badge"></span></header>
+<nav class="tabs"><button data-t="main">Plot</button><button data-t="adv">Advanced</button></nav>
 <section><h2>Status</h2><div id="msg">…</div><div id="bar"><i></i></div>
-<div class="kv">Position from zero: <b id="pos">not set</b></div>
-<button id="unlock" style="width:100%;margin-top:8px">Unlock machine (after a stop or alarm)</button></section>
+<div class="kv">Position from zero: <b id="pos">not set</b></div></section>
 
-<section><h2>1 · Pen height</h2>
-<div class="kv">Now: <b id="penz"></b> · Up value: <b id="upz"></b> · Down value: <b id="downz"></b></div>
-<input type="range" id="z" min="0" max="9" step="0.5" value="0">
-<div class="row"><button id="penup">Pen up</button><button id="pendown">Pen down</button></div>
+<div data-tab="main">
+<section id="alarm" hidden><h2>Machine locked</h2>
+<div class="kv">After a STOP or alarm the controller refuses moves until it is unlocked. Check nothing is jammed first.</div>
+<button id="unlockmain">Unlock machine</button></section>
+
+<section><h2>Pen</h2>
+<div class="row big"><button id="penup">Pen up</button><button id="pendown">Pen down</button></div>
+<div class="kv">Now <b id="penz"></b> · up <b class="upz"></b> · down <b class="downz"></b>. Fine-tune heights on Advanced.</div></section>
+
+<section><h2>Zero</h2>
+<div class="row big"><button id="gozero">Go to zero</button><button id="zero" class="primary">Set zero here</button></div>
+<div class="kv">Put the raised pen at the paper's lower-left corner, then set zero. The jog pad is on Advanced.</div></section>
+
+<section><h2>Plot</h2>
+<div class="kv">File: <b id="file">none</b></div>
+<div class="layers" id="layers"></div>
+<div class="kv" id="layerinfo"></div>
+<img id="prev" alt="" hidden>
+<div class="kv" id="notes"></div>
+<button id="plot" class="primary" style="width:100%;margin-top:10px;min-height:64px;font-size:19px">Plot</button></section>
+</div>
+
+<div data-tab="adv" hidden>
+<section><h2>Unlock</h2>
+<button id="unlock" style="width:100%">Unlock machine (after a stop or alarm)</button></section>
+
+<section><h2>Pen height</h2>
+<div class="znow" id="penz2"></div>
+<div class="kv" style="text-align:center">Up value <b class="upz"></b> · Down value <b class="downz"></b></div>
+<div class="row steps" id="zsteps"><button data-z="0.05">0.05</button><button data-z="0.1">0.1</button><button data-z="0.25">0.25</button><button data-z="0.5" class="on">0.5</button><button data-z="1">1</button></div>
+<div class="row big" style="margin-top:10px"><button id="zdn">− Lower</button><button id="zup">+ Raise</button></div>
 <div class="row" style="margin-top:10px"><button id="saveup">Save this as UP</button><button id="savedown">Save this as DOWN</button></div>
-<div class="kv">Slide to move the pen, then save the height that's right.</div>
+<div class="kv">Nudge until the pen just touches (or clears) the paper, then save. Higher Z = higher pen.</div>
 <div class="row" style="align-items:center;margin-top:12px"><label for="settle" style="flex:2">Pen settle time (s)</label>
 <input id="settle" type="number" min="0" max="5" step="0.1" inputmode="decimal" style="flex:1;min-height:48px;font:inherit;text-align:center;border-radius:11px;border:1px solid var(--line);padding:0 8px;background:var(--card);color:var(--ink)">
 <button id="savesettle" style="flex:0 0 90px">Save</button></div>
 <button id="testline" style="width:100%;margin-top:10px">Draw 10 mm test line</button>
 <div class="kv">Pause after each pen move, so the pen has landed before it moves. If marks come out as dots, raise it. The test line goes 10 mm along +X from where the pen is.</div></section>
 
-<section><h2>2 · Position &amp; zero</h2>
+<section><h2>Jog</h2>
 <div class="row steps" id="steps"><button data-s="1">1 mm</button><button data-s="5">5 mm</button><button data-s="10" class="on">10 mm</button><button data-s="50">50 mm</button></div>
 <div class="pad">
 <span></span><button data-j="0,1">▲ Y+</button><span></span>
 <button data-j="-1,0">◀ X−</button><span></span><button data-j="1,0">X+ ▶</button>
 <span></span><button data-j="0,-1">▼ Y−</button><span></span></div>
-<div class="row"><button id="gozero">Go to zero</button><button id="zero" class="primary">Set zero here</button></div>
-<div class="kv">Pen must be up to move. Put the pen at the paper's lower-left corner, then set zero.</div></section>
+<div class="kv">Pen must be up to move.</div></section>
 
 <section><h2>Start delay</h2>
 <div class="row" style="align-items:center"><label for="delay" style="flex:2">Wait before plotting (seconds)</label><input id="delay" type="number" min="0" max="600" step="1" inputmode="numeric" style="flex:1;min-height:48px;font:inherit;border-radius:11px;border:1px solid var(--line);padding:0 12px;background:var(--card);color:var(--ink)"></div>
-<div class="kv">Applies to registration marks and plotting. STOP cancels the countdown.</div></section>
+<div class="kv">Applies to outline, registration marks and plotting. STOP cancels the countdown.</div></section>
 
-<section><h2>3 · Outline (where the paper goes)</h2>
+<section><h2>Rotation</h2>
+<div id="rotbox" hidden>
+<div class="kv">Rotate (clockwise)</div>
+<div class="row steps" id="rots"><button data-r="0">0°</button><button data-r="90">90°</button><button data-r="180">180°</button><button data-r="270">270°</button></div>
+<div class="kv" id="rotinfo"></div></div>
+<div class="kv" id="norot">Load an SVG file to rotate it.</div></section>
+
+<section><h2>Outline (where the paper goes)</h2>
 <div id="outlinebox" hidden>
 <div class="row steps" id="outlinesel"></div>
 <div class="kv" id="outlineinfo"></div>
@@ -753,31 +823,26 @@ img{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#ff
 <div class="kv">Load a dry-erase pen, draw this on the whiteboard, then place the paper inside it.</div></div>
 <div class="kv" id="nooutline">Load an SVG file to draw its outline.</div></section>
 
-<section><h2>4 · Registration marks</h2>
+<section><h2>Registration marks</h2>
 <div class="kv">Paper <b id="paper"></b> <span id="papersrc"></span></div>
 <div class="row" style="align-items:center"><label for="tickmm" style="flex:2">Tick size (mm)</label>
 <button id="tickdn" style="flex:0 0 56px">−</button>
 <input id="tickmm" type="number" min="0.5" max="50" step="0.5" inputmode="decimal" style="flex:1;min-height:48px;font:inherit;text-align:center;border-radius:11px;border:1px solid var(--line);padding:0 8px;background:var(--card);color:var(--ink)">
 <button id="tickup" style="flex:0 0 56px">+</button></div>
 <button id="reg" style="width:100%;margin-top:10px">Draw registration marks</button></section>
-
-<section><h2>5 · Plot</h2>
-<div class="kv">File: <b id="file">none</b></div>
-<div id="rotbox" hidden>
-<div class="kv">Rotate (clockwise)</div>
-<div class="row steps" id="rots"><button data-r="0">0°</button><button data-r="90">90°</button><button data-r="180">180°</button><button data-r="270">270°</button></div>
-<div class="kv" id="rotinfo"></div></div>
-<div id="layerbox" hidden>
-<div class="row" style="align-items:center"><span id="swatch" style="flex:0 0 28px;height:28px;border-radius:50%;border:1px solid var(--line)"></span>
-<select id="layer" style="flex:1;min-height:48px;font:inherit;border-radius:11px;border:1px solid var(--line);padding:0 10px;background:var(--card);color:var(--ink)"></select></div>
-<div class="kv" id="layerinfo"></div></div><img id="prev" alt="" hidden>
-<button id="plot" class="primary" style="width:100%;margin-top:10px">Plot</button></section>
+</div>
 
 <button id="stop">STOP</button>
 <script>
 const T=new URLSearchParams(location.search).get('token');
-let step=10,S={},delaySet=false,tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='';
+let step=10,zstep=0.5,S={},delaySet=false,tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
 const $=id=>document.getElementById(id);
+const setText=(sel,t)=>document.querySelectorAll(sel).forEach(e=>e.textContent=t);
+function showTab(t){if(t!=='adv')t='main';localStorage.setItem('plotterTab',t);
+  for(const d of document.querySelectorAll('[data-tab]'))d.hidden=d.dataset.tab!==t;
+  for(const b of document.querySelectorAll('nav.tabs button'))b.classList.toggle('on',b.dataset.t===t)}
+for(const b of document.querySelectorAll('nav.tabs button'))b.onclick=()=>{showTab(b.dataset.t);scrollTo(0,0)};
+showTab(localStorage.getItem('plotterTab'));
 async function api(path,body){
   const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Token':T,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
   const j=await r.json(); if(!r.ok){$('msg').textContent=j.error||'Error';throw new Error(j.error)} return j}
@@ -786,16 +851,18 @@ function render(s){S=s;
   $('msg').textContent=(s.busy?'⏳ '+s.busy+' — ':'')+s.message;
   const [d,t]=s.progress;$('bar').firstElementChild.style.width=(s.busy&&t?100*d/t:0)+'%';
   $('pos').textContent=s.pos?s.pos[0].toFixed(1)+', '+s.pos[1].toFixed(1)+' mm (estimate)':'not set';
-  $('penz').textContent='Z'+s.pen_z;$('upz').textContent='Z'+s.pen_up_z;$('downz').textContent='Z'+s.pen_down_z;
+  $('alarm').hidden=!s.needs_unlock;
+  $('penz').textContent='Z'+s.pen_z;$('penz2').textContent='Z'+s.pen_z;setText('.upz','Z'+s.pen_up_z);setText('.downz','Z'+s.pen_down_z);
+  $('penup').classList.toggle('on',s.pen_z===s.pen_up_z);$('pendown').classList.toggle('on',s.pen_z===s.pen_down_z);
   $('paper').textContent=s.paper_size;$('papersrc').textContent=s.batch?'(batch sheet; ticks go on every card)':s.paper_source==='file'?'(from the loaded file)':'(from profile; file has no page size)';if(!tickSet){$('tickmm').value=s.tick_mm;tickSet=true}
   if(!settleSet){$('settle').value=s.pen_settle_s;settleSet=true}
   $('file').textContent=s.file||'none';$('prev').hidden=!s.has_preview;
-  $('rotbox').hidden=!s.has_preview;
+  $('rotbox').hidden=!s.has_preview;$('norot').hidden=!!s.has_preview;
   for(const b of document.querySelectorAll('#rots button'))b.classList.toggle('on',+b.dataset.r===s.rotation);
   $('rotinfo').textContent=s.rotation?'Drawing and registration marks are turned '+s.rotation+'° to match the paper.':'';
   const pk=s.has_preview?s.file+'|'+s.layer+'|'+s.rotation:'';
   if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/file.svg?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+'&k='+Date.now()}
-  for(const b of document.querySelectorAll('button:not(#stop)'))b.disabled=!!s.busy;
+  for(const b of document.querySelectorAll('button:not(#stop):not(nav.tabs button)'))b.disabled=!!s.busy;
   const fmt=m=>m?m[0].toFixed(1)+' × '+m[1].toFixed(1)+' mm ('+(m[0]/25.4).toFixed(1)+' × '+(m[1]/25.4).toFixed(1)+' in)':'unknown';
   $('outlinebox').hidden=!s.has_preview;$('nooutline').hidden=!!s.has_preview;
   const OPTS=s.batch?[['cards','Each card'],['card_art','Card artwork'],['page','Sheet edge']]:[['page','Paper edge'],['art','Artwork box']];
@@ -803,23 +870,32 @@ function render(s){S=s;
     OPTS.forEach(o=>{const b=document.createElement('button');b.dataset.o=o[0];b.textContent=o[1];b.onclick=()=>{outlineSel=o[0];render(S)};box.appendChild(b)})}
   for(const b of document.querySelectorAll('#outlinesel button'))b.classList.toggle('on',b.dataset.o===outlineSel);
   $('outlineinfo').textContent=outlineSel==='cards'?s.batch.cards+' cards: the edge of each card\'s paper':outlineSel==='card_art'?s.batch.cards+' cards: the box around each card\'s artwork':outlineSel==='page'?(s.batch?'Sheet: ':'Paper: ')+fmt(s.paper_mm):'Artwork: '+fmt(s.art_mm);
-  renderLayers(s);$('layer').disabled=!!s.busy;
-  $('plot').disabled=!!s.busy||!s.file;
   if(!delaySet){$('delay').value=s.start_delay_s;delaySet=true}
-  if(!document.activeElement||document.activeElement.id!=='z')$('z').value=s.pen_z}
+  renderLayers(s);
+  const notes=[];if(s.rotation)notes.push('Rotated '+s.rotation+'° (set on Advanced).');
+  const dl=+$('delay').value||0;if(dl>0)notes.push('Starts after a '+dl+' s delay (set on Advanced).');
+  $('notes').textContent=notes.join(' ');
+  $('plot').disabled=!!s.busy||!s.file}
 function renderLayers(s){
-  const L=s.layers||[];$('layerbox').hidden=L.length===0;
-  const sig=JSON.stringify(L);
-  if(sig!==layerSig){layerSig=sig;const sel=$('layer');sel.innerHTML='';
-    if(L.length>1){const o=document.createElement('option');o.value='all';o.textContent='All layers (one pen)';sel.appendChild(o)}
-    L.forEach((l,i)=>{const o=document.createElement('option');o.value=l.id;o.textContent=(i+1)+' · '+l.pen+' · '+l.name+' ('+l.paths+' paths)';sel.appendChild(o)})}
-  if(document.activeElement!==$('layer'))$('layer').value=String(s.layer);
+  const L=s.layers||[],done=new Set((s.layers_done||[]).map(String)),box=$('layers');
+  const items=L.length>1?[{id:'all',name:'All layers',pen:'one pen',paths:L.reduce((a,l)=>a+l.paths,0)}].concat(L):L;
+  const sig=JSON.stringify([items,[...done]]);
+  if(sig!==layerSig){layerSig=sig;box.innerHTML='';
+    items.forEach((l,i)=>{const b=document.createElement('button');b.dataset.id=l.id;
+      const sw=document.createElement('span');sw.className='sw';sw.style.background=l.id==='all'?'linear-gradient(135deg,#e33,#fc3,#3c6,#36f)':(l.hex||'transparent');
+      const nm=document.createElement('span');nm.className='nm';nm.textContent=(l.id==='all'?'':(L.indexOf(l)+1)+' · ')+l.name;
+      const sm=document.createElement('small');sm.textContent=l.pen+' · '+l.paths+' paths';nm.appendChild(sm);
+      const ck=document.createElement('span');ck.className='ck';ck.textContent=done.has(String(l.id))&&l.id!=='all'?'✓ done':'';
+      b.append(sw,nm,ck);b.onclick=()=>act('/api/layer',{layer:l.id==='all'?'all':l.id});box.appendChild(b)})}
+  for(const b of box.children){b.classList.toggle('on',b.dataset.id===String(s.layer));b.disabled=!!s.busy}
   const cur=L.find(l=>String(l.id)===String(s.layer));
-  $('swatch').style.background=cur?(cur.hex||'transparent'):'linear-gradient(135deg,#e33,#fc3,#3c6,#36f)';
-  $('layerinfo').textContent=cur?'Load the '+cur.pen+' pen before plotting this layer.':(L.length?'Every layer is drawn with the one pen that is loaded.':'');
-  $('plot').textContent=cur?'Plot layer: '+cur.name:(L.length?'Plot all layers':'Plot')}
+  $('layerinfo').textContent=cur?'Load the '+cur.pen+' pen before plotting this layer.':(L.length>1?'Every layer is drawn with the one pen that is loaded.':'');
+  $('plot').textContent=cur?'Plot layer: '+cur.name:(L.length>1?'Plot all layers':'Plot')}
 const act=(path,body)=>api(path,body).then(render).catch(()=>{});
-$('z').onchange=e=>act('/api/pen',{z:+e.target.value});
+const clampZ=z=>{const [lo,hi]=S.z_range||[0,9];return Math.min(hi,Math.max(lo,Math.round(z*100)/100))};
+const nudge=d=>{zq=zq.then(()=>act('/api/pen',{z:clampZ(S.pen_z+d*zstep)}))};
+$('zup').onclick=()=>nudge(1);$('zdn').onclick=()=>nudge(-1);
+for(const b of document.querySelectorAll('#zsteps button'))b.onclick=()=>{zstep=+b.dataset.z;for(const o of document.querySelectorAll('#zsteps button'))o.classList.toggle('on',o===b)};
 $('penup').onclick=()=>act('/api/pen',{z:S.pen_up_z});
 $('pendown').onclick=()=>act('/api/pen',{z:S.pen_down_z});
 $('saveup').onclick=()=>act('/api/save_height',{which:'up'});
@@ -827,17 +903,18 @@ $('savedown').onclick=()=>act('/api/save_height',{which:'down'});
 $('savesettle').onclick=()=>act('/api/settle',{seconds:+$('settle').value||0});
 $('testline').onclick=()=>confirm('Lower the pen and draw a 10 mm line along +X from here?')&&act('/api/test_line',{mm:10});
 $('outline').onclick=()=>confirm('Load the pen for the outline (a dry-erase pen?), then draw the '+({cards:'edge of each card',card_art:'box around each card\'s artwork',page:S.batch?'sheet edge':'paper edge',art:'artwork box'}[outlineSel])+'?')&&act('/api/outline',{which:outlineSel,delay:+$('delay').value||0});
-$('unlock').onclick=()=>confirm('Clear the alarm lock ($X)? Check that nothing is jammed and the machine is clear first.')&&act('/api/unlock',{});
+const unlock=()=>confirm('Clear the alarm lock ($X)? Check that nothing is jammed and the machine is clear first.')&&act('/api/unlock',{});
+$('unlock').onclick=unlock;$('unlockmain').onclick=unlock;
 $('gozero').onclick=()=>act('/api/goto_zero',{});
 $('zero').onclick=()=>confirm('Set the current pen position as zero (X0 Y0)?')&&act('/api/zero',{});
 $('reg').onclick=()=>confirm('Draw registration marks at the page corners? Check the pen is loaded and the paper is placed.')&&act('/api/registration',{delay:+$('delay').value||0,tick_mm:+$('tickmm').value||2});
 for(const b of document.querySelectorAll('#rots button'))b.onclick=()=>act('/api/rotate',{degrees:+b.dataset.r});
-$('layer').onchange=e=>act('/api/layer',{layer:e.target.value==='all'?'all':+e.target.value});
 $('plot').onclick=()=>{const cur=(S.layers||[]).find(l=>String(l.id)===String(S.layer));
   const what=cur?'layer "'+cur.name+'" with the '+cur.pen+' pen':(S.layers&&S.layers.length>1?'ALL layers with whatever pen is loaded':S.file);
   if(confirm('Plot '+what+' now? The machine will move.'))act('/api/plot',{delay:+$('delay').value||0})};
 const tickStep=d=>{$('tickmm').value=Math.min(50,Math.max(0.5,(+$('tickmm').value||2)+d))};
 $('tickdn').onclick=()=>tickStep(-0.5);$('tickup').onclick=()=>tickStep(0.5);
+$('delay').oninput=()=>render(S);
 $('stop').onclick=()=>act('/api/stop',{});
 for(const b of document.querySelectorAll('[data-j]'))b.onclick=()=>{const [x,y]=b.dataset.j.split(',').map(Number);act('/api/jog',{dx:x*step,dy:y*step})};
 for(const b of document.querySelectorAll('#steps button'))b.onclick=()=>{step=+b.dataset.s;for(const o of document.querySelectorAll('#steps button'))o.classList.toggle('on',o===b)};
