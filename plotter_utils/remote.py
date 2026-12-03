@@ -985,7 +985,7 @@ function renderLevel(s){
     g.style.gridTemplateColumns='auto repeat('+L.xs.length+',1fr)';
     for(let j=L.ys.length-1;j>=0;j--){const lab=document.createElement('span');lab.textContent='Y'+L.ys[j].toFixed(0);g.appendChild(lab);
       L.xs.forEach((x,i)=>{const inp=document.createElement('input');inp.className='num';inp.type='number';inp.step='1';
-        inp.inputMode='numeric';inp.dataset.r=j;inp.dataset.c=i;inp.placeholder='?';inp.title='X'+x.toFixed(0)+' Y'+L.ys[j].toFixed(0);g.appendChild(inp)})}
+        inp.dataset.r=j;inp.dataset.c=i;inp.placeholder='?';inp.title='X'+x.toFixed(0)+' Y'+L.ys[j].toFixed(0);g.appendChild(inp)})}
     g.appendChild(document.createElement('span'));
     L.xs.forEach(x=>{const lab=document.createElement('span');lab.textContent='X'+x.toFixed(0);g.appendChild(lab)})}}
 function renderLayers(s){
