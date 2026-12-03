@@ -9,11 +9,13 @@ import socket
 import tempfile
 import threading
 import time
+from dataclasses import fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import vpype
 
+from .config import MachineProfile
 from .compose import cards_outline_document, cards_registration_document, compose_cards
 from .drawing import (bounding_box_document, document_to_svg_text, page_size_label, page_size_string,
                       registration_ticks_svg, rotate_document, svg_page_size_mm, write_svg)
@@ -31,6 +33,8 @@ __all__ = ["RemoteControl", "serve_remote", "qr_svg"]
 _ACTIVE = globals().setdefault("_ACTIVE", [])
 
 MAX_JOG_MM = 100
+# Profile fields that say how to reach the machine; reloading saved settings never changes them
+CONNECTION_FIELDS = {"name", "test_mode", "port", "baud", "agent_url", "agent_token"}
 Z_RANGE = (0, 9)
 
 
@@ -101,6 +105,10 @@ class RemoteControl:
         self.counting = False  # True during the start delay, before the machine has moved
         self.needs_unlock = False  # True after a STOP or alarm, until unlock() succeeds
         self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step"}, awaiting readings
+        self.saved_differs = self._saved_differences()
+        if self.saved_differs:
+            self.message = ("The saved settings file has different " + ", ".join(self.saved_differs) +
+                            ". Press Reload saved settings (Advanced) to use it.")
 
     # ---- state -------------------------------------------------------------
 
@@ -123,7 +131,54 @@ class RemoteControl:
             "needs_unlock": self.needs_unlock, "layers_done": sorted(self.layers_done),
             "down_here": self._down_here(), "z_map": z_map_summary(p.z_map), "level": self.level,
             "level_area_mm": self._level_area(),
+            "save_file": os.path.basename(self.save_path) if self.save_path else None,
+            "saved_differs": self.saved_differs,
         }
+
+    def _load_saved(self):
+        """The profile in save_path, or None if there is no such file."""
+        if not (self.save_path and os.path.exists(self.save_path)):
+            return None
+        try:
+            return MachineProfile.load(self.save_path)
+        except (OSError, ValueError, TypeError) as e:
+            raise RemoteError(f"Could not read {os.path.basename(self.save_path)}: {e}")
+
+    def _saved_differences(self):
+        """Readable names of the settings that differ between save_path and the profile in use."""
+        try:
+            saved = self._load_saved()
+        except RemoteError:
+            return []
+        if saved is None:
+            return []
+        names = {"z_map": "height map", "pen_down_z": "pen down height", "pen_up_z": "pen up height"}
+        return [names.get(f.name, f.name.replace("_", " ")) for f in fields(saved)
+                if f.name not in CONNECTION_FIELDS and getattr(saved, f.name) != getattr(self.profile, f.name)]
+
+    def _save(self):
+        """Writes the profile to save_path (if given); the file then matches what is in use."""
+        if self.save_path:
+            self.profile.save(self.save_path)
+            self.saved_differs = []
+
+    def reload_saved(self):
+        """Replaces the profile's settings (pen heights, height map, feed, ...) with the ones in
+        save_path. Connection settings (port, test mode, agent) are kept."""
+        if self.busy:
+            raise RemoteError(f"Busy: {self.busy} in progress")
+        saved = self._load_saved()
+        if saved is None:
+            raise RemoteError("No saved settings file" + (f" at {self.save_path}" if self.save_path
+                                                          else ": start serve_remote(..., save_path=...)"))
+        changed = self._saved_differences()
+        for f in fields(saved):
+            if f.name not in CONNECTION_FIELDS:
+                setattr(self.profile, f.name, getattr(saved, f.name))
+        self.saved_differs = []
+        name = os.path.basename(self.save_path)
+        self.message = (f"Reloaded {name}: " + ", ".join(changed) + " updated." if changed
+                        else f"Reloaded {name}: nothing had changed.")
 
     def _down_here(self):
         """Pen-down Z at the current position: pen_down_z plus the height map's offset there."""
@@ -320,8 +375,7 @@ class RemoteControl:
             z = round(self.pen_z - (self._down_here() - self.profile.pen_down_z), 3)
             note = f" (Z{self.pen_z:g} here, less this spot's map offset)"
         setattr(self.profile, f"pen_{which}_z", z)
-        if self.save_path:
-            self.profile.save(self.save_path)
+        self._save()
         self.message = f"Pen {which} height = Z{z:g}{note}" + (" (saved)" if self.save_path else " (not saved to disk)")
 
     def set_settle(self, seconds):
@@ -330,8 +384,7 @@ class RemoteControl:
         if not 0 <= seconds <= 5:
             raise RemoteError("Settle time must be 0-5 s")
         self.profile.pen_settle_s = seconds
-        if self.save_path:
-            self.profile.save(self.save_path)
+        self._save()
         self.message = f"Pen settle time = {seconds:g} s" + (" (saved)" if self.save_path else " (not saved to disk)")
 
     def draw_test_line(self, mm=10):
@@ -457,16 +510,14 @@ class RemoteControl:
         except (TypeError, ValueError) as e:
             raise RemoteError(f"Readings: {e}")
         self.profile.z_map = z_map
-        if self.save_path:
-            self.profile.save(self.save_path)
+        self._save()
         sm = z_map_summary(z_map)
         self.message = (f"Height map saved: {sm['cols']} x {sm['rows']} points, offsets {sm['min']:+.2f} to "
                         f"{sm['max']:+.2f} Z" + ("" if self.save_path else " (not saved to disk)"))
 
     def clear_level(self):
         self.profile.z_map = None
-        if self.save_path:
-            self.profile.save(self.save_path)
+        self._save()
         self.message = "Height map cleared: the pen uses one down height everywhere."
 
     def start_registration(self, delay=None, tick_mm=None):
@@ -650,6 +701,7 @@ class RemoteControl:
                         body.get("ticks", 5), body.get("step", 0.1), body.get("delay")),
                     "/api/level_save": lambda: remote.save_level(body["readings"]),
                     "/api/level_clear": remote.clear_level,
+                    "/api/reload_saved": remote.reload_saved,
                     "/api/stop": remote.stop,
                 }
                 if path not in routes:
@@ -817,7 +869,7 @@ nav.tabs button{flex:1;min-height:40px;border:0;background:transparent;font-weig
 nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.15)}
 .big button{min-height:64px;font-size:19px;font-weight:600}
 .row button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
-#alarm{border-color:var(--warn)}#alarm h2{color:var(--warn)}
+#alarm,#differs{border-color:var(--warn)}#alarm h2,#differs h2{color:var(--warn)}
 #unlockmain{width:100%;background:var(--warn);border-color:var(--warn);color:#fff;font-weight:600}
 .layers{display:flex;flex-direction:column;gap:8px}
 .layers button{display:flex;align-items:center;gap:12px;text-align:left;min-height:56px;padding:6px 12px}
@@ -835,6 +887,9 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <nav class="tabs"><button data-t="main">Plot</button><button data-t="adv">Advanced</button></nav>
 <section><h2>Status</h2><div id="msg">…</div><div id="bar"><i></i></div>
 <div class="kv">Position from zero: <b id="pos">not set</b></div></section>
+<section id="differs" hidden><h2>Saved settings not loaded</h2>
+<div class="kv" id="differstext"></div>
+<button class="reload" style="width:100%">Reload saved settings</button></section>
 
 <div data-tab="main">
 <section id="alarm" hidden><h2>Machine locked</h2>
@@ -859,6 +914,11 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 </div>
 
 <div data-tab="adv" hidden>
+<section><h2>Saved settings</h2>
+<div class="kv" id="saveinfo"></div>
+<button class="reload" style="width:100%">Reload saved settings</button>
+<div class="kv">Reads the pen heights, height map, settle time and other settings back from the file. The port and test mode stay as they are.</div></section>
+
 <section><h2>Unlock</h2>
 <button id="unlock" style="width:100%">Unlock machine (after a stop or alarm)</button></section>
 
@@ -943,6 +1003,9 @@ async function api(path,body){
   const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Token':T,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
   const j=await r.json(); if(!r.ok){$('msg').textContent=j.error||'Error';throw new Error(j.error)} return j}
 function render(s){S=s;
+  $('differs').hidden=!(s.saved_differs&&s.saved_differs.length);
+  $('differstext').textContent=s.saved_differs&&s.saved_differs.length?s.save_file+' has a different '+s.saved_differs.join(', ')+' than the settings in use. Reload it, or the next save will overwrite it.':'';
+  $('saveinfo').textContent=s.save_file?'File: '+s.save_file:'No settings file: start serve_remote(..., save_path="machine.json") to keep settings.';
   $('mode').textContent=s.test_mode?'TEST MODE':'LIVE';$('mode').className='badge '+(s.test_mode?'test':'live');
   $('msg').textContent=(s.busy?'⏳ '+s.busy+' — ':'')+s.message;
   const [d,t]=s.progress;$('bar').firstElementChild.style.width=(s.busy&&t?100*d/t:0)+'%';
@@ -1033,6 +1096,7 @@ $('savelevel').onclick=()=>{const L=S.level,R=L.ys.map(()=>L.xs.map(()=>null));l
   for(const inp of document.querySelectorAll('#readgrid input')){if(inp.value===''){missing++;continue}R[+inp.dataset.r][+inp.dataset.c]=+inp.value}
   if(missing){$('msg').textContent='Enter a count for every point ('+missing+' empty).';return}
   act('/api/level_save',{readings:R})};
+for(const b of document.querySelectorAll('button.reload'))b.onclick=()=>act('/api/reload_saved',{});
 $('clearlevel').onclick=()=>confirm('Clear the height map and use one down height everywhere?')&&act('/api/level_clear',{});
 for(const b of document.querySelectorAll('[data-j]'))b.onclick=()=>{const [x,y]=b.dataset.j.split(',').map(Number);act('/api/jog',{dx:x*step,dy:y*step})};
 for(const b of document.querySelectorAll('#steps button'))b.onclick=()=>{step=+b.dataset.s;for(const o of document.querySelectorAll('#steps button'))o.classList.toggle('on',o===b)};

@@ -559,6 +559,7 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 
 | Section | What it does |
 |---|---|
+| **Saved settings** | Shows the `save_path` file. **Reload saved settings** reads pen heights, height map, settle time and the rest back from it; the port, test mode and agent stay as they are. If the server starts with settings that differ from the file (for example a profile built in the cell instead of loaded), a warning box with the same button appears on both tabs, because the next save would overwrite the file. |
 | **Unlock** | The same `$X` button, always available (not while a job runs). |
 | **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
 | **Leveling (height map)** | Draws tick ladders on a grid, takes your readings, and saves `profile.z_map`; see [Leveling](#leveling-a-height-map-for-an-uneven-bed). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset. |
@@ -609,6 +610,16 @@ Only the differences between points are used: the counts are centred on their me
 presses as hard as your DOWN height did before, and DOWN remains the one setting to tune (paper on
 top just needs a new DOWN). From then on every plot, outline and registration run follows the map,
 from the tablet and from notebook jobs. **Clear height map** goes back to one height everywhere.
+
+The map is stored in the `save_path` file, so it survives restarts if the notebook loads that file:
+
+```python
+profile = pu.MachineProfile.load("machine.json")
+remote = pu.serve_remote(profile, file="art.svg", save_path="machine.json")
+```
+
+If the profile wasn't loaded from the file, press **Reload saved settings** on Advanced. The page
+warns when the file and the settings in use differ.
 
 ### Batches of cards (tiling several SVGs)
 

@@ -114,3 +114,28 @@ def test_remote_leveling_flow(remote):
 
     assert remote.call("/api/level_clear", {})[1]["z_map"] is None
     assert pu.MachineProfile.load(remote.save_path).z_map is None
+
+
+def test_remote_warns_about_and_reloads_saved_settings(art, tmp_path):
+    path = str(tmp_path / "machine.json")
+    pu.MachineProfile(z_map=MAP, pen_down_z=5.5, port="/dev/elsewhere").save(path)
+    fresh = pu.MachineProfile(bed_size_mm=(210, 297))  # built in the cell instead of loaded: no map
+    r = pu.serve_remote(fresh, file=art, host="127.0.0.1", port=0, save_path=path, show_qr=False)
+    try:
+        state = r.state()
+        assert {"height map", "pen down height"} <= set(state["saved_differs"])
+        assert "Reload saved settings" in state["message"]
+        r.reload_saved()
+        assert fresh.z_map == MAP and fresh.pen_down_z == 5.5
+        assert fresh.port == "/dev/ttyACM0" and fresh.test_mode  # connection settings kept
+        assert r.state()["saved_differs"] == [] and "height map" in r.message
+    finally:
+        r.shutdown()
+
+
+def test_reload_without_a_file_is_refused_and_saving_clears_the_warning(remote, tmp_path):
+    assert remote.call("/api/reload_saved", {})[0] == 409  # nothing saved yet
+    remote.saved_differs = ["height map"]
+    remote.call("/api/settle", {"seconds": 0.2})  # any save writes the file: now in sync
+    assert remote.call("/api/state")[1]["saved_differs"] == []
+    assert remote.call("/api/reload_saved", {})[0] == 200
