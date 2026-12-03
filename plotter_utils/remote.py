@@ -343,11 +343,20 @@ class RemoteControl:
                 mm = vpype.convert_length("1mm")
                 self.art_mm = ((bounds[2] - bounds[0]) / mm, (bounds[3] - bounds[1]) / mm)
 
-    def preview_svg(self, layer="all"):
+    def preview_svg(self, layer="all", part=None):
         """
         SVG bytes for the page preview: the whole file, or just one layer drawn at its
-        place on the page. Raises KeyError for an unknown layer.
+        place on the page. With `part` (an index), only that part of the current selection
+        when the plot is split. Raises KeyError for an unknown layer or part.
         """
+        if part is not None:
+            parts = self._plot_parts() if layer == self.layer_sel else None
+            if not parts or not 0 <= part < len(parts["docs"]):
+                raise KeyError(part)
+            doc = parts["docs"][part]
+            buf = io.StringIO()
+            vpype.write_svg(buf, doc, page_size=doc.page_size)
+            return self._with_card_boxes(buf.getvalue().encode())
         if (layer == "all" or not self.layers) and self.rotation == 0:
             with open(self.file, "rb") as f:
                 return self._with_card_boxes(f.read())
@@ -748,11 +757,14 @@ class RemoteControl:
                 if path == "/api/state":
                     return self._send(200, remote.state())
                 if path == "/api/file.svg" and remote.file and remote.file.lower().endswith(".svg"):
-                    layer = (parse_qs(urlparse(self.path).query).get("layer") or ["all"])[0]
+                    q = parse_qs(urlparse(self.path).query)
+                    layer = (q.get("layer") or ["all"])[0]
+                    part = (q.get("part") or [None])[0]
                     try:
-                        svg = remote.preview_svg("all" if layer == "all" else int(layer))
-                    except (KeyError, ValueError):
-                        return self._send(404, {"error": "no such layer"})
+                        svg = remote.preview_svg("all" if layer == "all" else int(layer),
+                                                 None if part is None else int(part))
+                    except (KeyError, ValueError, RemoteError):
+                        return self._send(404, {"error": "no such layer or part"})
                     return self._send(200, svg, "image/svg+xml")
                 self._send(404, {"error": "not found"})
 
@@ -1112,8 +1124,9 @@ function render(s){S=s;
   $('rotbox').hidden=!s.has_preview;$('norot').hidden=!!s.has_preview;
   for(const b of document.querySelectorAll('#rots button'))b.classList.toggle('on',+b.dataset.r===s.rotation);
   $('rotinfo').textContent=s.rotation?'Drawing and registration marks are turned '+s.rotation+'° to match the paper.':'';
-  const pk=s.has_preview?s.file+'|'+s.layer+'|'+s.rotation:'';
-  if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/file.svg?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+'&k='+Date.now()}
+  const np=(s.parts||[]).length,part=np>1?'&part='+s.part:'';
+  const pk=s.has_preview?s.file+'|'+s.layer+'|'+s.rotation+'|'+np+part:'';
+  if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/file.svg?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+part+'&k='+Date.now()}
   for(const b of document.querySelectorAll('button:not(#stop):not(nav.tabs button)'))b.disabled=!!s.busy;
   const fmt=m=>m?m[0].toFixed(1)+' × '+m[1].toFixed(1)+' mm ('+(m[0]/25.4).toFixed(1)+' × '+(m[1]/25.4).toFixed(1)+' in)':'unknown';
   $('outlinebox').hidden=!s.has_preview;$('nooutline').hidden=!!s.has_preview;

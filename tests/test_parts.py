@@ -90,3 +90,28 @@ def test_changing_the_layer_starts_parts_over(remote, tmp_path):
     remote.call("/api/part", {"part": 2})
     state = remote.call("/api/layer", {"layer": "all"})[1]
     assert len(state["parts"]) == 5 and state["part"] == 0  # 500 paths, a fresh start
+
+
+def test_preview_shows_only_the_selected_part(remote, tmp_path):
+    import urllib.error
+    import urllib.request
+
+    path = tmp_path / "dashes.svg"
+    with open(path, "w") as f:
+        vp.write_svg(f, _dashes(300), page_size=vp.convert_page_size("a4"))
+    remote.set_file(str(path))
+    remote.call("/api/max_paths", {"n": 100})
+
+    def preview(query):
+        url = f"http://127.0.0.1:{remote.port}/api/file.svg?{query}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"X-Token": remote.token})) as r:
+            return r.read().decode()
+
+    whole = preview("layer=all")
+    first, last = preview("layer=all&part=0"), preview("layer=all&part=2")
+    assert whole.count("<line") + whole.count("<polyline") + whole.count("<path") >= 300
+    assert first.count("<line") + first.count("<polyline") + first.count("<path") == 100
+    assert first != last and 'width="21' in first  # still the full page, so the part sits where it plots
+    for bad in ("layer=all&part=3", "layer=1&part=0"):  # past the end; not the selected layer
+        with pytest.raises(urllib.error.HTTPError):
+            preview(bad)
