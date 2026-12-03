@@ -527,17 +527,28 @@ remote = pu.serve_remote(profile, file="layerfile/00_Red_Box_ff0000.svg", save_p
 
 The cell returns immediately; the server runs on a background thread.
 
-| Page section | What it does |
+The page has two tabs (it remembers the one you used last), and **STOP** is always visible.
+
+**Plot tab** (the everyday controls):
+
+| Section | What it does |
 |---|---|
-| **Pen height** | Slider moves the pen to any Z 0–9; **Pen up / Pen down** go to the stored values; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
-| **Position & zero** | Jog X/Y by 1, 5, 10 or 50 mm; **Set zero here** (`G92 X0 Y0`); **Go to zero** returns the raised pen to that point in a straight line. Shows an estimated position from zero. |
-| **Outline** | Draws a rectangle for the **paper edge** (the SVG's page, rotated if you rotated it) or the **artwork box** (the smallest box around all the drawn paths), at the same position the plot will use, so you can mark where the paper goes, e.g. with a dry-erase pen on a whiteboard, before placing it. Shows the size in mm and inches. Needs zero set and an SVG; it uses whatever pen is loaded. |
-| **Registration marks** | Draws corner ticks at the corners of the **loaded file's page size** (read from the SVG; the page shows which). The **Tick size (mm)** box (with − / +) sets how far in the diagonal runs, 0.5–50 mm. Falls back to `profile.paper_size` for raw G-code files. |
-| **Rotate** | For an SVG, turns the drawing 0 / 90 / 180 / 270° **clockwise**, the same as turning the paper. The preview, the plot, the registration marks and the paper-size readout all follow (a landscape page becomes portrait). If the rotated page doesn't fit `bed_size_mm`, plotting is refused before anything moves. Rotation resets when you load another file. |
-| **Layer picker** | For an SVG, lists its layers as `1 · Red · Red box (12 paths)` with a color swatch and which pen to load. **Plot** draws only the selected layer; "All layers (one pen)" draws everything with whatever pen is loaded (the confirm dialog says so). With several layers the picker starts on the first, not "All". When a layer finishes it advances to the next and the status says which pen to swap in. |
-| **Plot** | Previews the SVG (just the selected layer, at its place on the page, when you pick one) and plots the selected layer (optimized, unless `optimize=False`). A raw `.gcode` file is sent as is. |
-| **Unlock machine** | In the Status section: sends `$X` (after a confirmation) to clear the controller's alarm lock, which a STOP mid-move often leaves behind. Not available while a job runs. Position stays unknown, so jog and set zero afterwards. A "locked" (`error:9`) refusal on any move now tells you to press it. |
-| **STOP** | Always visible. Feed hold + soft reset; position is lost, so set zero again. |
+| **Pen** | Large **Pen up / Pen down** buttons that go to the stored heights; the one the pen is at is highlighted. |
+| **Zero** | **Set zero here** (`G92 X0 Y0`) and **Go to zero**, which returns the raised pen to that point in a straight line. The status card shows an estimated position from zero. |
+| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. |
+| **Machine locked** | Appears only when the controller needs unlocking: after STOP mid-move or an alarm, or when it refuses a move with `error:9`. Sends `$X` after a confirmation. Position stays unknown, so set zero again afterwards. |
+
+**Advanced tab:**
+
+| Section | What it does |
+|---|---|
+| **Unlock** | The same `$X` button, always available (not while a job runs). |
+| **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
+| **Jog** | Move X/Y by 1, 5, 10 or 50 mm (the pen must be up). |
+| **Start delay** | Seconds to count down before an outline, registration marks or a plot starts; STOP cancels the countdown. |
+| **Rotation** | For an SVG, turns the drawing 0 / 90 / 180 / 270° **clockwise**, the same as turning the paper. The preview, the plot, the registration marks and the paper-size readout all follow. If the rotated page doesn't fit `bed_size_mm`, plotting is refused before anything moves. Resets when you load another file. |
+| **Outline** | Draws a rectangle for the **paper edge** or the **artwork box** (the smallest box around all the drawn paths), at the same position the plot will use, so you can mark where the paper goes, e.g. with a dry-erase pen on a whiteboard, before placing it. Needs zero set and an SVG; it uses whatever pen is loaded. |
+| **Registration marks** | Draws corner ticks at the corners of the **loaded file's page size** (read from the SVG). **Tick size (mm)** sets how far in the diagonal runs, 0.5-50 mm. Falls back to `profile.paper_size` for raw G-code files. |
 
 Safeguards built in:
 
@@ -548,7 +559,7 @@ Safeguards built in:
   pen up; one job runs at a time (a second tap is rejected); only STOP works during a job.
 - **Limits.** Jogs are capped at 100 mm and, once zero is set and `bed_size_mm` is known, are refused
   if they would leave the bed. Z is limited to 0–9.
-- **Start delay.** A "Start delay" box on the page (default `profile.start_delay_s`) counts down before registration or a plot starts; STOP cancels the countdown without losing your zero.
+- **Start delay.** A "Start delay" box on the Advanced tab (default `profile.start_delay_s`) counts down before registration or a plot starts; STOP cancels the countdown without losing your zero.
 - **Confirmations.** Set zero, registration and plot each ask "are you sure?" on the tablet.
 - **Laser files.** A raw G-code file containing `M3`/`M4` is refused unless you start the server with
   `allow_laser=True`.
