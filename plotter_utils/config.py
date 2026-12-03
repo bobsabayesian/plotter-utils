@@ -37,6 +37,8 @@ class MachineProfile:
     start_delay_s: float = 0       # countdown before any plot/registration starts; Abort/STOP cancels it
     draw_feed: float = 2000        # mm/min; the reference project allows 50-2500
     invert_y: bool = False         # flip Y if drawings come out mirrored vertically
+    z_map: dict = None             # bed height map from leveling (see leveling.py); None = flat bed
+    z_map_segment_mm: float = 5    # with a map, strokes are split into pieces this long so Z can follow
     pens: dict = field(default_factory=lambda: dict(DEFAULT_PENS))
 
     def save(self, filename):

@@ -62,6 +62,7 @@ all work. Rows below that don't say so are **still unverified on hardware**.
 | Remote page: pen up/down, nudge and save heights, jog, zero, layers, plot | **Used on a real iDraw**; works |
 | SVG splitting, G-code generation, optimization, job JSON, runner | Tested (see `tests/`) |
 | Serial streaming against a simulated controller | Tested |
+| Leveling height map (tick ladders, Z following the bed) | Tested in simulation; **not yet tried on the real iDraw** |
 | Notebook widget stepper | Constructed only; buttons not exercised |
 | Real iDraw firmware is GRBL | Reported by third-party listings, **unconfirmed** |
 | Pen lift = `G00 Z<0-9>`, 0 up / 6 down | From the iDraw **H A3** reference project; **unverified on A1** |
@@ -292,6 +293,18 @@ Custom page sizes are `"WIDTHxHEIGHT[unit]"` with no spaces; units `in, cm, mm, 
 | `cards_outline_document(placements, sheet_size_px, which)` | One rectangle per card: `"cards"` (page edge) or `"card_art"` (artwork bounds). |
 | `cards_registration_document(placements, sheet_size_px, tick_mm)` | Four corner ticks inside every card. |
 
+### `plotter_utils.leveling`
+
+Height map for a bed that is not flat. See [Leveling](#leveling-a-height-map-for-an-uneven-bed).
+
+| Name | Description |
+|---|---|
+| `grid_points(width_mm, height_mm, cols, rows, ticks_each_side=5)` | `(xs, ys)` of an evenly spread grid, with margins so each ladder fits. |
+| `ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9))` | Lines that draw a tick ladder at every grid point: tick `k` is at `X + 2k` mm and `pen_down_z + k * step`, deeper to the right. Raises `ValueError` outside the Z range or the bed. |
+| `build_z_map(xs, ys, readings, step, profile)` | Height map dict (`xs`, `ys`, `offsets` in Z units) from tick counts, centred on their mean. |
+| `z_offset(z_map, x, y)` | Bilinear offset at a point; outside the grid, the nearest edge's value. |
+| `down_z_at(profile, x, y)` | `pen_down_z` plus the map's offset there. |
+
 ### `plotter_utils.optimize`
 
 | Name | Description |
@@ -303,7 +316,7 @@ Custom page sizes are `"WIDTHxHEIGHT[unit]"` with no spaces; units `in, cm, mm, 
 
 | Name | Description |
 |---|---|
-| `document_to_gcode(doc, profile, layer_ids=None)` | G-code lines: `G21`, `G90`, `F<feed>`; per path: pen up, `G00` to start, pen down, `G01` segments; finishes pen up and `G00 X0 Y0`. Raises `ValueError` outside `bed_size_mm`. |
+| `document_to_gcode(doc, profile, layer_ids=None)` | G-code lines: `G21`, `G90`, `F<feed>`; per path: pen up, `G00` to start, pen down, `G01` segments; finishes pen up and `G00 X0 Y0`. Raises `ValueError` outside `bed_size_mm`. With `profile.z_map`, pen-down Z comes from the map and strokes are split every `z_map_segment_mm` so `G01 X Y Z` follows the bed. |
 | `estimate_plot(doc, profile)` | `{"draw_mm", "travel_mm", "seconds"}`. A lower bound: ignores acceleration and pen-lift time. |
 
 Sample output:
@@ -412,6 +425,8 @@ The per-layer sequence from `build_layer_job`:
 | `start_delay_s` | `0` | Countdown (seconds) before any `plot` step, or the remote page's registration/plot, starts sending. Abort / STOP cancels it before anything moves. Per-step override: `{"action": "plot", "filename": ..., "delay": 10}`. |
 | `draw_feed` | `2000` | Feed rate, mm/min. |
 | `invert_y` | `False` | Flip Y if drawings come out vertically mirrored. |
+| `z_map` | `None` | Bed height map from [leveling](#leveling-a-height-map-for-an-uneven-bed); `None` = one down height everywhere. |
+| `z_map_segment_mm` | `5` | With a map, strokes are split into pieces this long so Z can follow the bed. |
 | `pens` | 7 CMY+ pens | `{name: (r, g, b)}` used by `split_layers` color matching. |
 
 ```python
@@ -546,6 +561,7 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 |---|---|
 | **Unlock** | The same `$X` button, always available (not while a job runs). |
 | **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
+| **Leveling (height map)** | Draws tick ladders on a grid, takes your readings, and saves `profile.z_map`; see [Leveling](#leveling-a-height-map-for-an-uneven-bed). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset. |
 | **Jog** | Move X/Y by 1, 5, 10 or 50 mm (the pen must be up). |
 | **Start delay** | Seconds to count down before an outline, registration marks or a plot starts; STOP cancels the countdown. |
 | **Rotation** | For an SVG, turns the drawing 0 / 90 / 180 / 270° **clockwise**, the same as turning the paper. The preview, the plot, the registration marks and the paper-size readout all follow. If the rotated page doesn't fit `bed_size_mm`, plotting is refused before anything moves. Resets when you load another file. |
@@ -572,6 +588,27 @@ Safeguards built in:
 `serve_remote` also shows the link as a **QR code** in the notebook; point the tablet's camera at it and tap the banner instead of typing the link. `remote.qr()` shows it again (`by_name=True` for the `.local` link), and `serve_remote(..., show_qr=False)` turns it off.
 
 `remote.seen()` prints the latest requests that reached the server (time, client IP, browser), which is the quickest way to tell whether a tablet is reaching the machine at all.
+
+### Leveling: a height map for an uneven bed
+
+If one pen-down height marks too lightly in some places and drags in others, the bed is not flat
+(or the gantry sags). There is no probe, so the plotter measures it with the pen, on the whiteboard:
+
+1. Load a **dry-erase pen**, put the pen at your origin mark and **set zero**. The map is in zero's
+   coordinates, so always zero at the same marked spot.
+2. On **Advanced → Leveling**, pick a grid (5 × 4 is a good start on A1) and the area. The area
+   defaults to `bed_size_mm`, or to the paper size if the bed size isn't set. Then press **Draw leveling ladders**.
+3. At each grid point there is a row of ticks, each pressing a little harder than the one before
+   (lightest on the left). The long tick is your saved DOWN height. Count from the long tick to the **first tick
+   with a solid line** (right +, left −) and type the counts into the grid on the page. The grid
+   is laid out as you see the board, with Y+ at the top. If a ladder has no solid tick, enter a
+   count past its end (for example 6 with 5 ticks a side), or redraw with a bigger **Tick step**.
+4. **Save height map**, then wipe the board.
+
+Only the differences between points are used: the counts are centred on their mean, so on average the pen
+presses as hard as your DOWN height did before, and DOWN remains the one setting to tune (paper on
+top just needs a new DOWN). From then on every plot, outline and registration run follows the map,
+from the tablet and from notebook jobs. **Clear height map** goes back to one height everywhere.
 
 ### Batches of cards (tiling several SVGs)
 
@@ -669,6 +706,7 @@ against a pty that stands in for the controller. None of it needs hardware.
 | Drawing is mirrored vertically | `invert_y=True` in the profile. |
 | Drawing is offset | You did not `set_zero()` at the paper's lower-left, or paper moved. |
 | Pen drags or does not mark | Calibrate `pen_down_z`; add `pen_settle_s`. |
+| Marks fine in some areas, missing in others | The bed isn't flat: make a height map ([Leveling](#leveling-a-height-map-for-an-uneven-bed)). |
 | `Point (…) mm is outside the bed` | Artwork or registration ticks exceed `bed_size_mm`; resize, or check the bed value. |
 | Pen unassigned in `split_layers` | The SVG layer has no stroke color; set it in the editor (Inkscape layers) or edit `pens`. |
 | Abort button seems frozen | Run `pu.job_stepper` (threaded) rather than calling `run_next()` in a notebook cell. |
@@ -809,6 +847,7 @@ plotter_utils/
   layers.py         SVG layer splitting, pen matching, grouping
   compose.py        tile several SVGs on one sheet, merge layers by pen, per-card outlines
   optimize.py       vpype path optimization and report
+  leveling.py       bed height map: tick ladders, readings -> z_map, interpolation
   gcode.py          Document -> G-code, time estimate
   gcode_sender.py   GRBL serial connection and raw G-code tools
   job.py            Step/Job plan, action registry, Frontend, JobRunner
@@ -820,6 +859,7 @@ examples/
   workflow.ipynb    end-to-end example notebook
 tests/
   test_pipeline.py  hardware-free tests
+  test_leveling.py  height map, ladders, G-code following the map, the remote flow
 deploy/
   plotter-agent.service  systemd unit for the agent
 pyproject.toml      packaging (core = pyserial; extras: full, test)

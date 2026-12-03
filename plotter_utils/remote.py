@@ -20,6 +20,7 @@ from .drawing import (bounding_box_document, document_to_svg_text, page_size_lab
 from .gcode import document_to_gcode, estimate_plot
 from .gcode_sender import GrblError, GrblStopped, connect, read_gcode
 from .job import wait_with_cancel
+from .leveling import build_z_map, down_z_at, grid_points, ladder_gcode, z_map_summary
 from .layers import extract_layer, layer_summaries, read_document
 from .optimize import optimize_document
 
@@ -99,6 +100,7 @@ class RemoteControl:
         self.cancel = threading.Event()
         self.counting = False  # True during the start delay, before the machine has moved
         self.needs_unlock = False  # True after a STOP or alarm, until unlock() succeeds
+        self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step"}, awaiting readings
 
     # ---- state -------------------------------------------------------------
 
@@ -119,7 +121,26 @@ class RemoteControl:
             "paper_mm": self.paper, "art_mm": self.art_mm,
             "z_range": Z_RANGE, "start_delay_s": self.profile.start_delay_s,
             "needs_unlock": self.needs_unlock, "layers_done": sorted(self.layers_done),
+            "down_here": self._down_here(), "z_map": z_map_summary(p.z_map), "level": self.level,
+            "level_area_mm": self._level_area(),
         }
+
+    def _down_here(self):
+        """Pen-down Z at the current position: pen_down_z plus the height map's offset there."""
+        if self.pos is None:
+            return self.profile.pen_down_z
+        return down_z_at(self.profile, *self.pos)
+
+    def _level_area(self):
+        """Default leveling area (mm): the bed if known, else the profile's paper size."""
+        if self.profile.bed_size_mm:
+            return list(self.profile.bed_size_mm)
+        try:
+            w, h = vpype.convert_page_size(self.profile.paper_size)
+            mm = vpype.convert_length("1mm")
+            return [round(w / mm, 1), round(h / mm, 1)]
+        except (ValueError, KeyError):
+            return [200, 200]
 
     def _paper_from_file(self):
         """(width_mm, height_mm) of the loaded SVG's page as it will sit on the machine
@@ -293,10 +314,15 @@ class RemoteControl:
     def save_pen_height(self, which):
         if which not in ("up", "down"):
             raise RemoteError("which must be 'up' or 'down'")
-        setattr(self.profile, f"pen_{which}_z", self.pen_z)
+        z, note = self.pen_z, ""
+        if which == "down" and self.profile.z_map and self.pos is not None:
+            # The map adds its offset here; store the reference height it is added to
+            z = round(self.pen_z - (self._down_here() - self.profile.pen_down_z), 3)
+            note = f" (Z{self.pen_z:g} here, less this spot's map offset)"
+        setattr(self.profile, f"pen_{which}_z", z)
         if self.save_path:
             self.profile.save(self.save_path)
-        self.message = f"Pen {which} height = Z{self.pen_z:g}" + (" (saved)" if self.save_path else " (not saved to disk)")
+        self.message = f"Pen {which} height = Z{z:g}{note}" + (" (saved)" if self.save_path else " (not saved to disk)")
 
     def set_settle(self, seconds):
         """Dwell after every pen move, so the pen has landed/lifted before XY motion continues."""
@@ -320,7 +346,7 @@ class RemoteControl:
         if self.pos is not None and p.bed_size_mm and self.pos[0] + mm > p.bed_size_mm[0]:
             raise RemoteError("The test line would leave the bed")
         dwell = [f"G04 P{p.pen_settle_s:g}"] if p.pen_settle_s else []
-        self._run("test line", ["G90", f"G00 Z{p.pen_down_z:g}", *dwell,
+        self._run("test line", ["G90", f"G00 Z{self._down_here():g}", *dwell,
                                 "G91", f"G01 X{mm:g} F{p.draw_feed:g}", "G90",
                                 f"G00 Z{p.pen_up_z:g}", *dwell])
         if self.pos is not None:
@@ -397,6 +423,51 @@ class RemoteControl:
             label = ("sheet edge" if self.placements else "paper edge") if which == "page" else "artwork box"
             size = f"{x1 - x0:.1f} x {y1 - y0:.1f} mm ({(x1 - x0) / 25.4:.1f} x {(y1 - y0) / 25.4:.1f} in)"
         self._start_job(f"{label} outline", document_to_gcode(doc, self.profile), size, delay)
+
+    # ---- leveling (see leveling.py) -----------------------------------------
+
+    def start_level_ladder(self, cols=5, rows=4, width_mm=None, height_mm=None, ticks=5, step=0.1, delay=None):
+        """Draws a tick ladder at every point of a cols x rows grid over a width x height area
+        from zero. Read the ladders and pass the counts to save_level()."""
+        self._require_ready()
+        area = self._level_area()
+        width_mm = float(width_mm or area[0])
+        height_mm = float(height_mm or area[1])
+        ticks, step = int(ticks), float(step)
+        try:
+            xs, ys = grid_points(width_mm, height_mm, cols, rows, ticks)
+            lines = ladder_gcode(self.profile, xs, ys, ticks, step, Z_RANGE)
+        except ValueError as e:
+            raise RemoteError(str(e))
+        level = {"xs": xs, "ys": ys, "ticks": ticks, "step": step}
+
+        def done():
+            self.level = level
+            self.pos = (0.0, 0.0)
+            self.message += " Read each ladder and enter the counts."
+        self._start_job("leveling ladders", lines, f"{len(xs)} x {len(ys)} points", delay, on_done=done)
+
+    def save_level(self, readings):
+        """Builds the height map from the ladder readings (rows bottom to top) and saves it."""
+        if not self.level:
+            raise RemoteError("Draw the leveling ladders first")
+        try:
+            readings = [[float(v) for v in row] for row in readings]
+            z_map = build_z_map(self.level["xs"], self.level["ys"], readings, self.level["step"], self.profile)
+        except (TypeError, ValueError) as e:
+            raise RemoteError(f"Readings: {e}")
+        self.profile.z_map = z_map
+        if self.save_path:
+            self.profile.save(self.save_path)
+        sm = z_map_summary(z_map)
+        self.message = (f"Height map saved: {sm['cols']} x {sm['rows']} points, offsets {sm['min']:+.2f} to "
+                        f"{sm['max']:+.2f} Z" + ("" if self.save_path else " (not saved to disk)"))
+
+    def clear_level(self):
+        self.profile.z_map = None
+        if self.save_path:
+            self.profile.save(self.save_path)
+        self.message = "Height map cleared: the pen uses one down height everywhere."
 
     def start_registration(self, delay=None, tick_mm=None):
         self._require_ready()
@@ -574,6 +645,11 @@ class RemoteControl:
                     "/api/layer": lambda: remote.select_layer(body["layer"]),
                     "/api/rotate": lambda: remote.set_rotation(body["degrees"]),
                     "/api/plot": lambda: remote.start_plot(body.get("delay")),
+                    "/api/level_ladder": lambda: remote.start_level_ladder(
+                        body.get("cols", 5), body.get("rows", 4), body.get("width_mm"), body.get("height_mm"),
+                        body.get("ticks", 5), body.get("step", 0.1), body.get("delay")),
+                    "/api/level_save": lambda: remote.save_level(body["readings"]),
+                    "/api/level_clear": remote.clear_level,
                     "/api/stop": remote.stop,
                 }
                 if path not in routes:
@@ -751,6 +827,9 @@ nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px 
 .layers .ck{flex:0 0 auto;color:var(--ok);font-weight:700}
 .znow{font-size:28px;font-weight:700;text-align:center;margin:4px 0 8px}
 #notes:empty{display:none}#notes{color:var(--warn)}
+input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;border:1px solid var(--line);padding:0 6px;background:var(--card);color:var(--ink);width:100%}
+.lvset{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px 10px;margin:8px 0}.lvset label{font-size:14px;color:var(--mute)}
+#readgrid{display:grid;gap:6px;margin:8px 0}#readgrid span{font-size:12px;color:var(--mute);text-align:center;align-self:center}
 </style></head><body>
 <header><h1>Plotter Remote</h1><span id="mode" class="badge"></span></header>
 <nav class="tabs"><button data-t="main">Plot</button><button data-t="adv">Advanced</button></nav>
@@ -796,6 +875,23 @@ nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px 
 <button id="testline" style="width:100%;margin-top:10px">Draw 10 mm test line</button>
 <div class="kv">Pause after each pen move, so the pen has landed before it moves. If marks come out as dots, raise it. The test line goes 10 mm along +X from where the pen is.</div></section>
 
+<section><h2>Leveling (height map)</h2>
+<div class="kv" id="zmapinfo"></div>
+<div class="lvset">
+<label>Columns<input id="lvcols" class="num" type="number" min="2" max="12" value="5" inputmode="numeric"></label>
+<label>Rows<input id="lvrows" class="num" type="number" min="2" max="12" value="4" inputmode="numeric"></label>
+<label>Ticks each side<input id="lvticks" class="num" type="number" min="2" max="10" value="5" inputmode="numeric"></label>
+<label>Width (mm)<input id="lvw" class="num" type="number" min="20" inputmode="decimal"></label>
+<label>Height (mm)<input id="lvh" class="num" type="number" min="20" inputmode="decimal"></label>
+<label>Tick step (Z)<input id="lvstep" class="num" type="number" min="0.01" max="1" step="0.01" value="0.1" inputmode="decimal"></label></div>
+<button id="ladder" style="width:100%">Draw leveling ladders</button>
+<div class="kv">Load a dry-erase pen and set zero at your marked origin. At each grid point this draws a row of ticks, each pressing a little harder than the one before (lightest on the left). The long tick is your saved DOWN height.</div>
+<div id="readbox" hidden>
+<div class="kv">For each point, count from the long tick to the <b>first tick with a solid line</b>: right is +, left is −, the long tick itself is 0. The grid is laid out as you see the board (Y+ at the top).</div>
+<div id="readgrid"></div>
+<button id="savelevel" class="primary" style="width:100%">Save height map</button></div>
+<button id="clearlevel" style="width:100%;margin-top:10px">Clear height map</button></section>
+
 <section><h2>Jog</h2>
 <div class="row steps" id="steps"><button data-s="1">1 mm</button><button data-s="5">5 mm</button><button data-s="10" class="on">10 mm</button><button data-s="50">50 mm</button></div>
 <div class="pad">
@@ -835,7 +931,7 @@ nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px 
 <button id="stop">STOP</button>
 <script>
 const T=new URLSearchParams(location.search).get('token');
-let step=10,zstep=0.5,S={},delaySet=false,tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
+let step=10,zstep=0.5,S={},delaySet=false,lvSet=false,lvSig='',tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
 const $=id=>document.getElementById(id);
 const setText=(sel,t)=>document.querySelectorAll(sel).forEach(e=>e.textContent=t);
 function showTab(t){if(t!=='adv')t='main';localStorage.setItem('plotterTab',t);
@@ -853,7 +949,7 @@ function render(s){S=s;
   $('pos').textContent=s.pos?s.pos[0].toFixed(1)+', '+s.pos[1].toFixed(1)+' mm (estimate)':'not set';
   $('alarm').hidden=!s.needs_unlock;
   $('penz').textContent='Z'+s.pen_z;$('penz2').textContent='Z'+s.pen_z;setText('.upz','Z'+s.pen_up_z);setText('.downz','Z'+s.pen_down_z);
-  $('penup').classList.toggle('on',s.pen_z===s.pen_up_z);$('pendown').classList.toggle('on',s.pen_z===s.pen_down_z);
+  $('penup').classList.toggle('on',s.pen_z===s.pen_up_z);$('pendown').classList.toggle('on',s.pen_z===s.down_here);
   $('paper').textContent=s.paper_size;$('papersrc').textContent=s.batch?'(batch sheet; ticks go on every card)':s.paper_source==='file'?'(from the loaded file)':'(from profile; file has no page size)';if(!tickSet){$('tickmm').value=s.tick_mm;tickSet=true}
   if(!settleSet){$('settle').value=s.pen_settle_s;settleSet=true}
   $('file').textContent=s.file||'none';$('prev').hidden=!s.has_preview;
@@ -871,11 +967,27 @@ function render(s){S=s;
   for(const b of document.querySelectorAll('#outlinesel button'))b.classList.toggle('on',b.dataset.o===outlineSel);
   $('outlineinfo').textContent=outlineSel==='cards'?s.batch.cards+' cards: the edge of each card\'s paper':outlineSel==='card_art'?s.batch.cards+' cards: the box around each card\'s artwork':outlineSel==='page'?(s.batch?'Sheet: ':'Paper: ')+fmt(s.paper_mm):'Artwork: '+fmt(s.art_mm);
   if(!delaySet){$('delay').value=s.start_delay_s;delaySet=true}
-  renderLayers(s);
+  renderLayers(s);renderLevel(s);
   const notes=[];if(s.rotation)notes.push('Rotated '+s.rotation+'° (set on Advanced).');
   const dl=+$('delay').value||0;if(dl>0)notes.push('Starts after a '+dl+' s delay (set on Advanced).');
   $('notes').textContent=notes.join(' ');
   $('plot').disabled=!!s.busy||!s.file}
+function renderLevel(s){
+  if(!lvSet){$('lvw').value=s.level_area_mm[0];$('lvh').value=s.level_area_mm[1];lvSet=true}
+  const m=s.z_map;
+  $('zmapinfo').innerHTML='';const b=document.createElement('b');
+  b.textContent=m?'On: '+m.cols+' × '+m.rows+' points over '+m.width_mm.toFixed(0)+' × '+m.height_mm.toFixed(0)+' mm, offsets '+(m.min>=0?'+':'')+m.min.toFixed(2)+' to '+(m.max>=0?'+':'')+m.max.toFixed(2)+' Z':'Off: one down height everywhere.';
+  $('zmapinfo').append('Height map: ',b);
+  if(m&&s.pen_z===s.down_here&&s.pos)$('zmapinfo').append(' Pen down here is Z'+s.down_here+'.');
+  $('clearlevel').hidden=!m;$('readbox').hidden=!s.level;
+  const sig=JSON.stringify(s.level);
+  if(s.level&&sig!==lvSig){lvSig=sig;const g=$('readgrid'),L=s.level;g.innerHTML='';
+    g.style.gridTemplateColumns='auto repeat('+L.xs.length+',1fr)';
+    for(let j=L.ys.length-1;j>=0;j--){const lab=document.createElement('span');lab.textContent='Y'+L.ys[j].toFixed(0);g.appendChild(lab);
+      L.xs.forEach((x,i)=>{const inp=document.createElement('input');inp.className='num';inp.type='number';inp.step='1';
+        inp.inputMode='numeric';inp.dataset.r=j;inp.dataset.c=i;inp.placeholder='?';inp.title='X'+x.toFixed(0)+' Y'+L.ys[j].toFixed(0);g.appendChild(inp)})}
+    g.appendChild(document.createElement('span'));
+    L.xs.forEach(x=>{const lab=document.createElement('span');lab.textContent='X'+x.toFixed(0);g.appendChild(lab)})}}
 function renderLayers(s){
   const L=s.layers||[],done=new Set((s.layers_done||[]).map(String)),box=$('layers');
   const items=L.length>1?[{id:'all',name:'All layers',pen:'one pen',paths:L.reduce((a,l)=>a+l.paths,0)}].concat(L):L;
@@ -897,7 +1009,7 @@ const nudge=d=>{zq=zq.then(()=>act('/api/pen',{z:clampZ(S.pen_z+d*zstep)}))};
 $('zup').onclick=()=>nudge(1);$('zdn').onclick=()=>nudge(-1);
 for(const b of document.querySelectorAll('#zsteps button'))b.onclick=()=>{zstep=+b.dataset.z;for(const o of document.querySelectorAll('#zsteps button'))o.classList.toggle('on',o===b)};
 $('penup').onclick=()=>act('/api/pen',{z:S.pen_up_z});
-$('pendown').onclick=()=>act('/api/pen',{z:S.pen_down_z});
+$('pendown').onclick=()=>act('/api/pen',{z:S.down_here});
 $('saveup').onclick=()=>act('/api/save_height',{which:'up'});
 $('savedown').onclick=()=>act('/api/save_height',{which:'down'});
 $('savesettle').onclick=()=>act('/api/settle',{seconds:+$('settle').value||0});
@@ -916,6 +1028,12 @@ const tickStep=d=>{$('tickmm').value=Math.min(50,Math.max(0.5,(+$('tickmm').valu
 $('tickdn').onclick=()=>tickStep(-0.5);$('tickup').onclick=()=>tickStep(0.5);
 $('delay').oninput=()=>render(S);
 $('stop').onclick=()=>act('/api/stop',{});
+$('ladder').onclick=()=>confirm('Draw leveling ladders over '+$('lvw').value+' × '+$('lvh').value+' mm from zero? Load a dry-erase pen first.')&&act('/api/level_ladder',{cols:+$('lvcols').value,rows:+$('lvrows').value,width_mm:+$('lvw').value,height_mm:+$('lvh').value,ticks:+$('lvticks').value,step:+$('lvstep').value,delay:+$('delay').value||0});
+$('savelevel').onclick=()=>{const L=S.level,R=L.ys.map(()=>L.xs.map(()=>null));let missing=0;
+  for(const inp of document.querySelectorAll('#readgrid input')){if(inp.value===''){missing++;continue}R[+inp.dataset.r][+inp.dataset.c]=+inp.value}
+  if(missing){$('msg').textContent='Enter a count for every point ('+missing+' empty).';return}
+  act('/api/level_save',{readings:R})};
+$('clearlevel').onclick=()=>confirm('Clear the height map and use one down height everywhere?')&&act('/api/level_clear',{});
 for(const b of document.querySelectorAll('[data-j]'))b.onclick=()=>{const [x,y]=b.dataset.j.split(',').map(Number);act('/api/jog',{dx:x*step,dy:y*step})};
 for(const b of document.querySelectorAll('#steps button'))b.onclick=()=>{step=+b.dataset.s;for(const o of document.querySelectorAll('#steps button'))o.classList.toggle('on',o===b)};
 const poll=()=>api('/api/state').then(render).catch(()=>{});poll();setInterval(poll,1000);
