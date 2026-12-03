@@ -1,9 +1,10 @@
 import copy
+import math
 
 import vpype
 import vpype_cli
 
-__all__ = ["optimize_document", "optimization_report"]
+__all__ = ["optimize_document", "optimization_report", "split_into_parts"]
 
 
 def optimize_document(document, merge=True, sort=True, reloop=True, simplify=True,
@@ -50,3 +51,29 @@ def optimization_report(before, after):
 
     b, a = stats(before), stats(after)
     return {"before": b, "after": a}
+
+
+def split_into_parts(document, max_paths):
+    """
+    Splits a Document into consecutive parts of at most max_paths paths each, keeping path
+    order, layer ids and layer metadata. Parts are made equal in size (12,000 paths with
+    max_paths=5000 gives three parts of 4,000). Run it after optimize_document: the sorted
+    order then makes each part one region of the sheet. Returns [document] when no split
+    is needed or max_paths is falsy.
+    """
+    order = [(lid, line) for lid in sorted(document.layers) for line in document.layers[lid]]
+    if not max_paths or len(order) <= max_paths:
+        return [document]
+    n = math.ceil(len(order) / int(max_paths))
+    size = math.ceil(len(order) / n)
+    parts = []
+    for start in range(0, len(order), size):
+        part = vpype.Document(page_size=document.page_size)
+        by_layer = {}
+        for lid, line in order[start:start + size]:
+            by_layer.setdefault(lid, []).append(line)
+        for lid, lines in by_layer.items():
+            lc = vpype.LineCollection(lines, metadata=dict(document.layers[lid].metadata))
+            part.add(lc, layer_id=lid, with_metadata=True)
+        parts.append(part)
+    return parts

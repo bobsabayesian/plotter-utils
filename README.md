@@ -311,13 +311,14 @@ Height map for a bed that is not flat. See [Leveling](#leveling-a-height-map-for
 |---|---|
 | `optimize_document(doc, merge, sort, reloop, simplify, merge_tolerance, simplify_tolerance)` | Returns a new, optimized Document; the input is untouched. Uses vpype's `linemerge`, `linesort`, `reloop`, `linesimplify`. |
 | `optimization_report(before, after)` | Path counts, drawn length, and pen-up travel for both (mm). |
+| `split_into_parts(doc, max_paths)` | List of Documents of at most `max_paths` paths each, equal in size, keeping path order and layers. Run after `optimize_document` so each part is one region of the sheet. `[doc]` if no split is needed. |
 
 ### `plotter_utils.gcode`
 
 | Name | Description |
 |---|---|
 | `document_to_gcode(doc, profile, layer_ids=None)` | G-code lines: `G21`, `G90`, `F<feed>`; per path: pen up, `G00` to start, pen down, `G01` segments; finishes pen up and `G00 X0 Y0`. Raises `ValueError` outside `bed_size_mm`. With `profile.z_map`, pen-down Z comes from the map and strokes are split every `z_map_segment_mm` so `G01 X Y Z` follows the bed. |
-| `estimate_plot(doc, profile)` | `{"draw_mm", "travel_mm", "seconds"}`. A lower bound: ignores acceleration and pen-lift time. |
+| `estimate_plot(doc, profile)` | `{"draw_mm", "travel_mm", "paths", "lift_s", "seconds"}`. Each path adds a pen down and up (`PEN_MOVE_S`, a 0.15 s guess, plus `pen_settle_s` each). A lower bound: ignores acceleration. |
 
 Sample output:
 
@@ -427,6 +428,7 @@ The per-layer sequence from `build_layer_job`:
 | `invert_y` | `False` | Flip Y if drawings come out vertically mirrored. |
 | `z_map` | `None` | Bed height map from [leveling](#leveling-a-height-map-for-an-uneven-bed); `None` = one down height everywhere. |
 | `z_map_segment_mm` | `5` | With a map, strokes are split into pieces this long so Z can follow the bed. |
+| `max_paths_per_part` | `None` | Remote page: split a plot with more paths than this (after optimizing) into parts. `None` = never split. |
 | `pens` | 7 CMY+ pens | `{name: (r, g, b)}` used by `split_layers` color matching. |
 
 ```python
@@ -552,13 +554,14 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 |---|---|
 | **Pen** | Large **Pen up / Pen down** buttons that go to the stored heights; the one the pen is at is highlighted. |
 | **Zero** | **Set zero here** (`G92 X0 Y0`) and **Go to zero**, which returns the raised pen to that point in a straight line. The status card shows an estimated position from zero. |
-| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. |
+| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. With **Split long plots** set, a plot with more paths is shown as numbered parts under the layers: **Plot** draws the selected part, a finished part gets a ✓, and the selection moves to the next part (same pen, no re-zeroing). The layer is marked done once every part is. The Plot button shows the estimated time, including pen lifts. |
 | **Machine locked** | Appears only when the controller needs unlocking: after STOP mid-move or an alarm, or when it refuses a move with `error:9`. Sends `$X` after a confirmation. Position stays unknown, so set zero again afterwards. |
 
 **Advanced tab:**
 
 | Section | What it does |
 |---|---|
+| **Split long plots** | Most paths per part (`profile.max_paths_per_part`; 0 = never split), saved with the profile. 2,000–5,000 is a good range. Changing the layer, file, rotation or this number starts the parts over. |
 | **Saved settings** | Shows the `save_path` file. **Reload saved settings** reads pen heights, height map, settle time and the rest back from it; the port, test mode and agent stay as they are. If the server starts with settings that differ from the file (for example a profile built in the cell instead of loaded), a warning box with the same button appears on both tabs, because the next save would overwrite the file. |
 | **Unlock** | The same `$X` button, always available (not while a job runs). |
 | **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
@@ -871,6 +874,7 @@ examples/
 tests/
   test_pipeline.py  hardware-free tests
   test_leveling.py  height map, ladders, G-code following the map, the remote flow
+  test_parts.py     splitting plots into parts, the lift-aware estimate, the remote part picker
 deploy/
   plotter-agent.service  systemd unit for the agent
 pyproject.toml      packaging (core = pyserial; extras: full, test)

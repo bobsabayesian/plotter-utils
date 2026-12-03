@@ -71,11 +71,17 @@ def document_to_gcode(document, profile, layer_ids=None):
     return out
 
 
+# Rough time for one pen move (down or up) before any settle dwell. Unmeasured on the iDraw:
+# a guess so that estimates for files with many paths are not wildly optimistic.
+PEN_MOVE_S = 0.15
+
+
 def estimate_plot(document, profile):
     """
-    Rough plot time from path lengths and the draw feed rate. Returns
-    {"draw_mm", "travel_mm", "seconds"}. Ignores acceleration and pen-lift time,
-    so treat it as a lower bound.
+    Rough plot time from path lengths, the draw feed rate and pen lifts. Returns
+    {"draw_mm", "travel_mm", "paths", "lift_s", "seconds"}. Each path costs a pen down and
+    a pen up (PEN_MOVE_S plus profile.pen_settle_s each). Ignores acceleration, so treat
+    it as a lower bound.
     """
     px_per_mm = vpype.convert_length("1mm")
     draw = document.length() / px_per_mm
@@ -83,8 +89,12 @@ def estimate_plot(document, profile):
     if isinstance(travel, tuple):  # some vpype versions return (total, mean)
         travel = travel[0]
     travel /= px_per_mm
+    paths = sum(len(lc) for lc in document.layers.values())
+    lift = paths * 2 * (PEN_MOVE_S + (profile.pen_settle_s or 0))
     return {
         "draw_mm": draw,
         "travel_mm": travel,
-        "seconds": (draw + travel) / (profile.draw_feed / 60),
+        "paths": paths,
+        "lift_s": lift,
+        "seconds": (draw + travel) / (profile.draw_feed / 60) + lift,
     }

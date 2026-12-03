@@ -24,7 +24,7 @@ from .gcode_sender import GrblError, GrblStopped, connect, read_gcode
 from .job import wait_with_cancel
 from .leveling import build_z_map, down_z_at, grid_points, ladder_gcode, z_map_summary
 from .layers import extract_layer, layer_summaries, read_document
-from .optimize import optimize_document
+from .optimize import optimize_document, split_into_parts
 
 __all__ = ["RemoteControl", "serve_remote", "qr_svg"]
 
@@ -104,6 +104,10 @@ class RemoteControl:
         self.cancel = threading.Event()
         self.counting = False  # True during the start delay, before the machine has moved
         self.needs_unlock = False  # True after a STOP or alarm, until unlock() succeeds
+        self._parts = None       # cached plot parts for the current selection (see _plot_parts)
+        self._parts_lock = threading.Lock()
+        self.part_sel = 0        # index of the part the Plot button draws
+        self.parts_done = set()  # part indexes plotted for the current selection
         self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step"}, awaiting readings
         self.saved_differs = self._saved_differences()
         if self.saved_differs:
@@ -131,6 +135,8 @@ class RemoteControl:
             "needs_unlock": self.needs_unlock, "layers_done": sorted(self.layers_done),
             "down_here": self._down_here(), "z_map": z_map_summary(p.z_map), "level": self.level,
             "level_area_mm": self._level_area(),
+            **self._parts_state(),
+            "max_paths_per_part": p.max_paths_per_part,
             "save_file": os.path.basename(self.save_path) if self.save_path else None,
             "saved_differs": self.saved_differs,
         }
@@ -180,6 +186,71 @@ class RemoteControl:
         self.message = (f"Reloaded {name}: " + ", ".join(changed) + " updated." if changed
                         else f"Reloaded {name}: nothing had changed.")
 
+    # ---- plot parts ----------------------------------------------------------
+
+    def _plot_parts(self):
+        """
+        The current selection (layer or all, rotated, optimized) split into parts of at most
+        profile.max_paths_per_part paths, with an estimate for each. Cached: optimizing a
+        large file takes a while, and the page polls every second. Choosing another layer,
+        file, rotation or part size starts over with no parts done. None for raw G-code.
+        """
+        if not (self.file and self.file.lower().endswith(".svg")):
+            return None
+        p = self.profile
+        key = (self.file, self.layer_sel, self.rotation, self.optimize, p.max_paths_per_part)
+        with self._parts_lock:
+            if self._parts is None or self._parts["key"] != key:
+                try:
+                    doc = self._view_document(self.layer_sel)
+                except KeyError:
+                    raise RemoteError("That layer is no longer in the file; set the file again")
+                if self.optimize:
+                    doc = optimize_document(doc)
+                self._parts = {"key": key, "docs": split_into_parts(doc, p.max_paths_per_part),
+                               "est_key": None, "est": None}
+                self.part_sel, self.parts_done = 0, set()
+            parts = self._parts
+            est_key = (p.pen_settle_s, p.draw_feed)
+            if parts["est_key"] != est_key:
+                parts["est"] = [estimate_plot(d, p) for d in parts["docs"]]
+                parts["est_key"] = est_key
+            return parts
+
+    def _parts_state(self):
+        try:
+            parts = self._plot_parts()
+        except RemoteError:
+            parts = None
+        if parts is None:
+            return {"parts": [], "part": 0, "plot_minutes": None}
+        est = parts["est"]
+        return {
+            "parts": [{"paths": e["paths"], "minutes": round(e["seconds"] / 60, 1), "done": i in self.parts_done}
+                      for i, e in enumerate(est)] if len(est) > 1 else [],
+            "part": self.part_sel,
+            "plot_minutes": round(sum(e["seconds"] for e in est) / 60, 1),
+        }
+
+    def select_part(self, part):
+        parts = self._plot_parts()
+        n = len(parts["docs"]) if parts else 1
+        part = int(part)
+        if not 0 <= part < n:
+            raise RemoteError(f"Part must be 1-{n}")
+        self.part_sel = part
+        self.message = f"Part {part + 1} of {n} selected."
+
+    def set_max_paths(self, n):
+        """Most paths per part (0 or None: never split). Saved with the profile."""
+        n = int(n or 0)
+        if n and not 100 <= n <= 1_000_000:
+            raise RemoteError("Paths per part must be 100-1,000,000, or 0 for no splitting")
+        self.profile.max_paths_per_part = n or None
+        self._save()
+        self.message = (f"Long plots are split into parts of at most {n:,} paths." if n
+                        else "Plots are no longer split into parts.") + ("" if self.save_path else " (not saved to disk)")
+
     def _down_here(self):
         """Pen-down Z at the current position: pen_down_z plus the height map's offset there."""
         if self.pos is None:
@@ -219,6 +290,7 @@ class RemoteControl:
         self.rotation = 0
         self.paper = self._paper_from_file()
         self.layers_done = set()
+        self._parts = None  # the same path may hold new content
         self._load_layers()
         self.message = f"File set: {os.path.basename(path)}"
 
@@ -539,10 +611,8 @@ class RemoteControl:
         name = os.path.basename(self.file)
         advance = None
         if self.file.lower().endswith(".svg"):
-            try:
-                doc = self._view_document(self.layer_sel)
-            except KeyError:
-                raise RemoteError("That layer is no longer in the file; set the file again")
+            parts = self._plot_parts()
+            docs, i = parts["docs"], self.part_sel
             if self.layer_sel != "all":
                 layer = next(l for l in self.layers if l.id == self.layer_sel)
                 name = f"{name} / {layer.name} ({layer.pen})"
@@ -556,11 +626,22 @@ class RemoteControl:
                 advance = lambda: self.layers_done.update(l.id for l in self.layers)
             if self.rotation:
                 name += f" (rotated {self.rotation}°)"
-            if self.optimize:
-                doc = optimize_document(doc)
-            lines = document_to_gcode(doc, self.profile)
-            est = estimate_plot(doc, self.profile)
-            note = f"about {est['seconds'] / 60:.1f} min"
+            if len(docs) > 1:
+                name += f", part {i + 1} of {len(docs)}"
+                finish = advance
+
+                def advance():
+                    if self._parts is not parts:  # the selection changed while plotting
+                        return
+                    self.parts_done.add(i)
+                    left = [k for k in range(len(docs)) if k not in self.parts_done]
+                    if left:
+                        self.part_sel = next((k for k in left if k > i), left[0])
+                        self.message += f" Next: part {self.part_sel + 1} of {len(docs)}, same pen."
+                    else:
+                        finish()
+            lines = document_to_gcode(docs[i], self.profile)
+            note = f"about {parts['est'][i]['seconds'] / 60:.1f} min"
         else:
             lines = read_gcode(self.file)
             if not self.allow_laser and any(re.search(r"\bM0?[34]\b", l, re.I) for l in lines):
@@ -701,6 +782,8 @@ class RemoteControl:
                         body.get("ticks", 5), body.get("step", 0.1), body.get("delay")),
                     "/api/level_save": lambda: remote.save_level(body["readings"]),
                     "/api/level_clear": remote.clear_level,
+                    "/api/part": lambda: remote.select_part(body["part"]),
+                    "/api/max_paths": lambda: remote.set_max_paths(body.get("n")),
                     "/api/reload_saved": remote.reload_saved,
                     "/api/stop": remote.stop,
                 }
@@ -879,6 +962,8 @@ nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px 
 .layers .ck{flex:0 0 auto;color:var(--ok);font-weight:700}
 .znow{font-size:28px;font-weight:700;text-align:center;margin:4px 0 8px}
 #notes:empty{display:none}#notes{color:var(--warn)}
+#partbox{margin-top:10px}#parts{display:flex;flex-wrap:wrap;gap:8px}#parts button{flex:0 0 auto;min-width:64px}
+#parts button.done{color:var(--ok)}#parts button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;border:1px solid var(--line);padding:0 6px;background:var(--card);color:var(--ink);width:100%}
 .lvset{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px 10px;margin:8px 0}.lvset label{font-size:14px;color:var(--mute)}
 #readgrid{display:grid;gap:6px;margin:8px 0}#readgrid span{font-size:12px;color:var(--mute);text-align:center;align-self:center}
@@ -908,6 +993,8 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <div class="kv">File: <b id="file">none</b></div>
 <div class="layers" id="layers"></div>
 <div class="kv" id="layerinfo"></div>
+<div id="partbox" hidden><div class="kv">This plot is split into parts (same pen, same zero):</div>
+<div id="parts"></div><div class="kv" id="partinfo"></div></div>
 <img id="prev" alt="" hidden>
 <div class="kv" id="notes"></div>
 <button id="plot" class="primary" style="width:100%;margin-top:10px;min-height:64px;font-size:19px">Plot</button></section>
@@ -918,6 +1005,12 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <div class="kv" id="saveinfo"></div>
 <button class="reload" style="width:100%">Reload saved settings</button>
 <div class="kv">Reads the pen heights, height map, settle time and other settings back from the file. The port and test mode stay as they are.</div></section>
+
+<section><h2>Split long plots</h2>
+<div class="row" style="align-items:center"><label for="maxpaths" style="flex:2">Most paths per part (0 = never split)</label>
+<input id="maxpaths" class="num" type="number" min="0" step="500" inputmode="numeric" style="flex:1">
+<button id="savemaxpaths" style="flex:0 0 90px">Save</button></div>
+<div class="kv">After optimizing, a plot with more paths than this is cut into equal parts, each one region of the sheet. Plot them one after another without re-zeroing. 2,000–5,000 is a good range.</div></section>
 
 <section><h2>Unlock</h2>
 <button id="unlock" style="width:100%">Unlock machine (after a stop or alarm)</button></section>
@@ -991,7 +1084,7 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <button id="stop">STOP</button>
 <script>
 const T=new URLSearchParams(location.search).get('token');
-let step=10,zstep=0.5,S={},delaySet=false,lvSet=false,lvSig='',tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
+let step=10,zstep=0.5,S={},delaySet=false,maxSet=false,partSig='',lvSet=false,lvSig='',tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
 const $=id=>document.getElementById(id);
 const setText=(sel,t)=>document.querySelectorAll(sel).forEach(e=>e.textContent=t);
 function showTab(t){if(t!=='adv')t='main';localStorage.setItem('plotterTab',t);
@@ -1030,11 +1123,24 @@ function render(s){S=s;
   for(const b of document.querySelectorAll('#outlinesel button'))b.classList.toggle('on',b.dataset.o===outlineSel);
   $('outlineinfo').textContent=outlineSel==='cards'?s.batch.cards+' cards: the edge of each card\'s paper':outlineSel==='card_art'?s.batch.cards+' cards: the box around each card\'s artwork':outlineSel==='page'?(s.batch?'Sheet: ':'Paper: ')+fmt(s.paper_mm):'Artwork: '+fmt(s.art_mm);
   if(!delaySet){$('delay').value=s.start_delay_s;delaySet=true}
-  renderLayers(s);renderLevel(s);
+  renderLayers(s);renderLevel(s);renderParts(s);
+  if(!maxSet){$('maxpaths').value=s.max_paths_per_part||0;maxSet=true}
   const notes=[];if(s.rotation)notes.push('Rotated '+s.rotation+'° (set on Advanced).');
   const dl=+$('delay').value||0;if(dl>0)notes.push('Starts after a '+dl+' s delay (set on Advanced).');
   $('notes').textContent=notes.join(' ');
   $('plot').disabled=!!s.busy||!s.file}
+const mins=m=>m>=90?(m/60).toFixed(1)+' h':Math.max(1,Math.round(m))+' min';
+function renderParts(s){
+  const P=s.parts||[];$('partbox').hidden=P.length<2;
+  const sig=JSON.stringify(P.map(p=>p.done));
+  if(sig+P.length!==partSig){partSig=sig+P.length;const box=$('parts');box.innerHTML='';
+    P.forEach((p,i)=>{const b=document.createElement('button');b.dataset.i=i;b.textContent=(i+1)+(p.done?' ✓':'');
+      b.classList.toggle('done',p.done);b.onclick=()=>act('/api/part',{part:i});box.appendChild(b)})}
+  for(const b of $('parts').children){b.classList.toggle('on',+b.dataset.i===s.part);b.disabled=!!s.busy}
+  const cur=P[s.part];
+  $('partinfo').textContent=cur?'Part '+(s.part+1)+' of '+P.length+': '+cur.paths.toLocaleString()+' paths, about '+mins(cur.minutes)+'. All parts: about '+mins(s.plot_minutes)+'.':'';
+  if(P.length>1)$('plot').textContent+=' · part '+(s.part+1)+' of '+P.length;
+  else if(s.plot_minutes!=null&&s.file)$('plot').textContent+=' · about '+mins(s.plot_minutes)}
 function renderLevel(s){
   if(!lvSet){$('lvw').value=s.level_area_mm[0];$('lvh').value=s.level_area_mm[1];lvSet=true}
   const m=s.z_map;
@@ -1086,6 +1192,7 @@ $('reg').onclick=()=>confirm('Draw registration marks at the page corners? Check
 for(const b of document.querySelectorAll('#rots button'))b.onclick=()=>act('/api/rotate',{degrees:+b.dataset.r});
 $('plot').onclick=()=>{const cur=(S.layers||[]).find(l=>String(l.id)===String(S.layer));
   const what=cur?'layer "'+cur.name+'" with the '+cur.pen+' pen':(S.layers&&S.layers.length>1?'ALL layers with whatever pen is loaded':S.file);
+  if((S.parts||[]).length>1)what+=', part '+(S.part+1)+' of '+S.parts.length;
   if(confirm('Plot '+what+' now? The machine will move.'))act('/api/plot',{delay:+$('delay').value||0})};
 const tickStep=d=>{$('tickmm').value=Math.min(50,Math.max(0.5,(+$('tickmm').value||2)+d))};
 $('tickdn').onclick=()=>tickStep(-0.5);$('tickup').onclick=()=>tickStep(0.5);
@@ -1097,6 +1204,7 @@ $('savelevel').onclick=()=>{const L=S.level,R=L.ys.map(()=>L.xs.map(()=>null));l
   if(missing){$('msg').textContent='Enter a count for every point ('+missing+' empty).';return}
   act('/api/level_save',{readings:R})};
 for(const b of document.querySelectorAll('button.reload'))b.onclick=()=>act('/api/reload_saved',{});
+$('savemaxpaths').onclick=()=>act('/api/max_paths',{n:+$('maxpaths').value||0});
 $('clearlevel').onclick=()=>confirm('Clear the height map and use one down height everywhere?')&&act('/api/level_clear',{});
 for(const b of document.querySelectorAll('[data-j]'))b.onclick=()=>{const [x,y]=b.dataset.j.split(',').map(Number);act('/api/jog',{dx:x*step,dy:y*step})};
 for(const b of document.querySelectorAll('#steps button'))b.onclick=()=>{step=+b.dataset.s;for(const o of document.querySelectorAll('#steps button'))o.classList.toggle('on',o===b)};
