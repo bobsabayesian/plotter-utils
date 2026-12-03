@@ -522,7 +522,7 @@ standing next to it, while your notebook stays in the other room.
 ```python
 profile = pu.MachineProfile.load("machine.json")        # test_mode still True? the page runs a simulator
 remote = pu.serve_remote(profile, file="layerfile/00_Red_Box_ff0000.svg", save_path="machine.json")
-# Plotter remote (TEST MODE): http://192.168.4.220:8000/?token=...   <- open this on the tablet
+# Plotter remote (TEST MODE): http://192.168.x.x:8000/?token=...   <- open this on the tablet
 ```
 
 The cell returns immediately; the server runs on a background thread.
