@@ -703,6 +703,10 @@ checking, profile and job round-trips, optimization (including that the input is
 a dry-run job from SVG to `.gcode`, and the serial streamer in both modes (plus error handling)
 against a pty that stands in for the controller. None of it needs hardware.
 
+`tests/test_page.py` runs the tablet page's JavaScript in headless Chromium (taps Plot, accepts the
+confirm, checks for script errors). It is skipped unless Playwright is installed:
+`pip install playwright && python -m playwright install chromium-headless-shell`.
+
 ---
 
 ## Troubleshooting
@@ -875,6 +879,7 @@ tests/
   test_pipeline.py  hardware-free tests
   test_leveling.py  height map, ladders, G-code following the map, the remote flow
   test_parts.py     splitting plots into parts, the lift-aware estimate, the remote part picker
+  test_page.py      the page's JavaScript in headless Chromium (skipped without Playwright)
 deploy/
   plotter-agent.service  systemd unit for the agent
 pyproject.toml      packaging (core = pyserial; extras: full, test)
