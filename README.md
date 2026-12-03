@@ -52,12 +52,14 @@ drives the notebook stepper today and a GUI later.
 
 ## Status and honesty box
 
-Everything here was developed **before the plotter arrived**. It is tested against a simulated GRBL
-serial port (a pty that answers `ok`), and the SVG/G-code stages are tested on generated artwork.
-**Nothing has been run on real iDraw hardware or on the Pi yet.**
+Most of this was developed **before the plotter arrived**, and is tested against a simulated GRBL
+serial port (a pty that answers `ok`) and generated artwork. The tablet remote page has since been
+used on a real iDraw: pen up/down and height calibration, jog, zero, layer selection and plotting
+all work. Rows below that don't say so are **still unverified on hardware**.
 
 | Item | Status |
 |---|---|
+| Remote page: pen up/down, nudge and save heights, jog, zero, layers, plot | **Used on a real iDraw**; works |
 | SVG splitting, G-code generation, optimization, job JSON, runner | Tested (see `tests/`) |
 | Serial streaming against a simulated controller | Tested |
 | Notebook widget stepper | Constructed only; buttons not exercised |
@@ -70,7 +72,7 @@ serial port (a pty that answers `ok`), and the SVG/G-code stages are tested on g
 | Laser use | Raw G-code streaming only; no laser-aware tooling yet |
 | Python 3.11 on the Pi | Not yet tried (developed on 3.14 with vpype 1.9) |
 
-Treat the first real session as commissioning, not production. The
+Treat your first real session as commissioning, not production. The
 [checklist](#first-connection-checklist) is written for that.
 
 ---
@@ -813,7 +815,7 @@ plotter_utils/
   agent.py          G-code agent for the machine on the plotter (pyserial only)
   agent_client.py   RemoteConnection: GrblConnection's interface through an agent
   notebook.py       ipywidgets stepper frontend
-  remote.py         tablet web UI: calibrate, jog, zero, registration, plot
+  remote.py         tablet web UI: pen, zero, layers and plot, plus an Advanced tab
 examples/
   workflow.ipynb    end-to-end example notebook
 tests/
@@ -821,6 +823,7 @@ tests/
 deploy/
   plotter-agent.service  systemd unit for the agent
 pyproject.toml      packaging (core = pyserial; extras: full, test)
+LICENSE             MIT
 ```
 
 `__all__` in each module controls what `import plotter_utils as pu` exposes; to add a module, give

@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "plotter-utils"
 version = "0.1.0"
 requires-python = ">=3.9"
+license = {text = "MIT"}
 # The core is just pyserial: that is all the G-code agent on the Pi Zero needs.
 dependencies = ["pyserial"]
 
