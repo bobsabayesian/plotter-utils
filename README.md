@@ -300,8 +300,9 @@ Height map for a bed that is not flat. See [Leveling](#leveling-a-height-map-for
 | Name | Description |
 |---|---|
 | `grid_points(width_mm, height_mm, cols, rows, ticks_each_side=5)` | `(xs, ys)` of an evenly spread grid, with margins so each ladder fits. |
-| `ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9))` | Lines that draw a tick ladder at every grid point: tick `k` is at `X + 2k` mm and `pen_down_z + k * step`, deeper to the right. Raises `ValueError` outside the Z range or the bed. |
+| `ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9), z_map=None)` | Lines that draw a tick ladder at every grid point: tick `k` is at `X + 2k` mm and `pen_down_z + k * step`, deeper to the right. With `z_map`, each ladder is centred on the map's height at its point (a check). Raises `ValueError` outside the Z range or the bed. |
 | `build_z_map(xs, ys, readings, step, profile)` | Height map dict (`xs`, `ys`, `offsets` in Z units) from tick counts, centred on their mean. |
+| `refine_z_map(z_map, readings, step, profile)` | The map plus the (centred) readings from a check: ladders drawn with `z_map=` on the map's own `xs`, `ys`. |
 | `z_offset(z_map, x, y)` | Bilinear offset at a point; outside the grid, the nearest edge's value. |
 | `down_z_at(profile, x, y)` | `pen_down_z` plus the map's offset there. |
 
@@ -565,7 +566,7 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 | **Saved settings** | Shows the `save_path` file. **Reload saved settings** reads pen heights, height map, settle time and the rest back from it; the port, test mode and agent stay as they are. If the server starts with settings that differ from the file (for example a profile built in the cell instead of loaded), a warning box with the same button appears on both tabs, because the next save would overwrite the file. |
 | **Unlock** | The same `$X` button, always available (not while a job runs). |
 | **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
-| **Leveling (height map)** | Draws tick ladders on a grid, takes your readings, and saves `profile.z_map`; see [Leveling](#leveling-a-height-map-for-an-uneven-bed). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset. |
+| **Leveling (height map)** | Draws tick ladders on a grid, takes your readings, and saves `profile.z_map`. **Check height map** redraws them at the map's heights and adds the leftover error to the map; see [Leveling](#leveling-a-height-map-for-an-uneven-bed). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset. |
 | **Jog** | Move X/Y by 1, 5, 10 or 50 mm (the pen must be up). |
 | **Start delay** | Seconds to count down before an outline, registration marks or a plot starts; STOP cancels the countdown. |
 | **Rotation** | For an SVG, turns the drawing 0 / 90 / 180 / 270° **clockwise**, the same as turning the paper. The preview, the plot, the registration marks and the paper-size readout all follow. If the rotated page doesn't fit `bed_size_mm`, plotting is refused before anything moves. Resets when you load another file. |
@@ -608,6 +609,15 @@ If one pen-down height marks too lightly in some places and drags in others, the
    is laid out as you see the board, with Y+ at the top. If a ladder has no solid tick, enter a
    count past its end (for example 6 with 5 ticks a side), or redraw with a bigger **Tick step**.
 4. **Save height map**, then wipe the board.
+5. **Check it:** press **Check height map**. That draws the ladders again on the map's own points,
+   each long tick at the map's height there, so where the map is right the ladder reads 0. Enter
+   the counts and press **Add readings to the height map**: each count is the error left at that point,
+   and it is added to the map. Repeat until every ladder reads about the same. That fixes a misread
+   ladder or a map that over- or under-corrects without starting over. (The grid settings above are
+   ignored for a check; **Ticks each side** and **Tick step** still apply, and a smaller step gives a finer check.)
+
+Drawing the ordinary ladders again starts from scratch: they ignore the current map, and saving
+replaces it.
 
 Only the differences between points are used: the counts are centred on their mean, so on average the pen
 presses as hard as your DOWN height did before, and DOWN remains the one setting to tune (paper on

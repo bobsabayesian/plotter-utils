@@ -52,3 +52,23 @@ def test_both_tabs_render_without_script_errors(remote, page):
     page.click("nav.tabs button[data-t=adv]")
     page.wait_for_timeout(1200)  # a poll or two re-renders everything
     assert page.errors == []
+
+
+def test_check_height_map_from_the_page(remote, page):
+    remote.set_zero()
+    page.goto(f"http://127.0.0.1:{remote.port}/?token={remote.token}")
+    page.click("nav.tabs button[data-t=adv]")
+    assert not page.is_visible("#checklevel")  # nothing to check yet
+    remote.profile.z_map = {"xs": [20.0, 120.0], "ys": [20.0, 120.0], "offsets": [[0, 0.2], [0, 0.2]]}
+    page.wait_for_selector("#checklevel", state="visible")
+    page.click("#checklevel")
+    page.wait_for_selector("#readbox", state="visible")
+    assert page.dialogs and "2 × 2 points" in page.dialogs[0]
+    assert remote.state()["level"]["check"]
+    assert page.inner_text("#savelevel") == "Add readings to the height map"
+    assert "Checking the map" in page.inner_text("#readhelp")
+    for inp in page.query_selector_all("#readgrid input"):
+        inp.fill("0")
+    page.click("#savelevel")
+    page.wait_for_function("document.getElementById('msg').textContent.includes('checks out')")
+    assert page.errors == []

@@ -4,7 +4,7 @@ import pytest
 import vpype as vp
 
 import plotter_utils as pu
-from plotter_utils.leveling import build_z_map, grid_points, ladder_gcode, z_offset
+from plotter_utils.leveling import build_z_map, grid_points, ladder_gcode, refine_z_map, z_offset
 
 from test_pipeline import art, remote  # noqa: F401  (fixtures)
 
@@ -139,3 +139,46 @@ def test_reload_without_a_file_is_refused_and_saving_clears_the_warning(remote, 
     remote.call("/api/settle", {"seconds": 0.2})  # any save writes the file: now in sync
     assert remote.call("/api/state")[1]["saved_differs"] == []
     assert remote.call("/api/reload_saved", {})[0] == 200
+
+
+def test_check_ladders_follow_the_map_and_refine_adds_the_readings():
+    p = pu.MachineProfile(pen_up_z=0, pen_down_z=6, bed_size_mm=(200, 200), z_map=MAP)
+    lines = ladder_gcode(p, [10, 100], [100], ticks_each_side=2, step=0.1, z_map=MAP)
+    downs = [z for z in _z_moves(lines) if z != 0]
+    centres = downs[2::5]  # the long tick of each ladder
+    assert centres == [pytest.approx(6 + z_offset(MAP, 10, 100)), pytest.approx(6.6)]
+    with pytest.raises(ValueError, match="leave Z"):  # the offsets count toward the Z range
+        ladder_gcode(pu.MachineProfile(pen_down_z=8.8), [50], [50], 2, 0.1, z_map=MAP)
+
+    refined = refine_z_map(MAP, [[0, 0], [0, 0]], 0.1, p)
+    assert refined["offsets"] == MAP["offsets"] and refined is not MAP
+    refined = refine_z_map(MAP, [[1, -1], [0, 0]], 0.1, p)
+    assert refined["offsets"] == [[0.1, 0.3], [0.2, 0.6]]
+
+
+def test_remote_checks_and_refines_the_map(remote):
+    remote.call("/api/zero", {})
+    assert remote.call("/api/level_ladder", {"check": True})[0] == 409  # no map yet
+    remote.call("/api/level_ladder", {"cols": 2, "rows": 2, "ticks": 2, "step": 0.1})
+    remote.wait_idle()
+    remote.call("/api/level_save", {"readings": [[0, 2], [0, 2]]})
+    first = remote.profile.z_map
+
+    remote.conn.sent.clear()
+    assert remote.call("/api/level_ladder", {"check": True, "cols": 9, "ticks": 2, "step": 0.1})[0] == 200
+    remote.wait_idle()
+    level = remote.call("/api/state")[1]["level"]
+    assert level["check"] and level["xs"] == first["xs"] and level["ys"] == first["ys"]
+    centres = [z for z in _z_moves(remote.conn.sent) if z != 0][2::5]
+    assert sorted(set(centres)) == [5.9, 6.1]  # each long tick at the map's height there
+
+    state = remote.call("/api/level_save", {"readings": [[0, 0], [0, 0]]})[1]
+    assert "checks out" in state["message"] and remote.profile.z_map == first
+    state = remote.call("/api/level_save", {"readings": [[1, -1], [1, -1]]})[1]
+    assert "refined" in state["message"]
+    assert pu.MachineProfile.load(remote.save_path).z_map["offsets"] == [[0.0, 0.0], [0.0, 0.0]]
+
+    remote.call("/api/level_ladder", {"check": True, "ticks": 2})
+    remote.wait_idle()
+    remote.call("/api/level_clear", {})
+    assert remote.call("/api/state")[1]["level"] is None  # check readings mean nothing without the map

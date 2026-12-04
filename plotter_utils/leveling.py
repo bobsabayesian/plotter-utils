@@ -12,6 +12,9 @@ height marks too lightly in some places and presses too hard in others. To measu
 3. build_z_map() turns those counts into a height map, profile.z_map. Only the differences
    between points matter: the counts are centred on their mean, so on average the pen presses
    exactly as hard as your saved DOWN height, and that height stays the one setting you tune.
+4. To check a map, draw the ladders again with z_map=profile.z_map on the map's own grid.
+   Each ladder is then centred on the map's height at its point, so a right map reads 0
+   everywhere. refine_z_map() adds what you read to the map.
 
 document_to_gcode() then lowers the pen to pen_down_z + z_offset(z_map, x, y), and splits
 long strokes so the height follows the surface along each stroke.
@@ -23,7 +26,8 @@ Pure Python, no vpype: the G-code agent imports nothing from here.
 """
 from bisect import bisect_right
 
-__all__ = ["grid_points", "ladder_gcode", "build_z_map", "z_offset", "z_map_summary", "down_z_at"]
+__all__ = ["grid_points", "ladder_gcode", "build_z_map", "refine_z_map", "z_offset", "z_map_summary",
+           "down_z_at"]
 
 TICK_SPACING_MM = 2.0   # distance between ticks in a ladder
 TICK_MM = 4.0           # length of an ordinary tick (drawn along +Y)
@@ -53,12 +57,15 @@ def _press(profile):
     return 1 if profile.pen_down_z >= profile.pen_up_z else -1
 
 
-def ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9)):
+def ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9), z_map=None):
     """
     G-code that draws one tick ladder at every grid point (xs x ys). Tick k (from -n to +n)
     is at X = x + k * 2 mm and is drawn at Z = pen_down_z + k * step in the direction that
     presses harder. Raises ValueError if a tick height is out of z_range or a tick leaves
     the bed. Ends with the pen up at X0 Y0.
+
+    With z_map, each ladder is centred on the map's down height at its point instead
+    (pen_down_z + z_offset): that checks the map. Where the map is right, the ladder reads 0.
     """
     n = int(ticks_each_side)
     if not 2 <= n <= 10:
@@ -68,9 +75,13 @@ def ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9)):
         raise ValueError("Tick step must be 0.01-1")
     lo, hi = z_range
     press = _press(profile)
-    heights = [round(profile.pen_down_z + press * k * step, 3) for k in range(-n, n + 1)]
-    if min(heights) < lo or max(heights) > hi:
-        raise ValueError(f"Ladder heights {min(heights):g}-{max(heights):g} leave Z {lo}-{hi}; "
+
+    def heights(x, y):
+        base = profile.pen_down_z + z_offset(z_map, x, y)
+        return [round(base + press * k * step, 3) for k in range(-n, n + 1)]
+    every = [z for y in ys for x in xs for z in heights(x, y)]
+    if min(every) < lo or max(every) > hi:
+        raise ValueError(f"Ladder heights {min(every):g}-{max(every):g} leave Z {lo}-{hi}; "
                          "use a smaller step or fewer ticks")
     bed = profile.bed_size_mm
     dwell = [f"G04 P{profile.pen_settle_s:g}"] if profile.pen_settle_s else []
@@ -79,7 +90,7 @@ def ladder_gcode(profile, xs, ys, ticks_each_side=5, step=0.1, z_range=(0, 9)):
     for j, y in enumerate(ys):
         row = xs if j % 2 == 0 else list(reversed(xs))  # serpentine: less travel
         for x in row:
-            for k, z in zip(range(-n, n + 1), heights):
+            for k, z in zip(range(-n, n + 1), heights(x, y)):
                 tx = x + k * TICK_SPACING_MM
                 y0, y1 = (y - CENTER_TICK_MM / 2, y + CENTER_TICK_MM / 2) if k == 0 else (y, y + TICK_MM)
                 if bed and not (0 <= tx <= bed[0] and 0 <= y0 and y1 <= bed[1]):
@@ -105,6 +116,17 @@ def build_z_map(xs, ys, readings, step, profile):
     press = _press(profile)
     offsets = [[round(press * (float(v) - mean) * step, 4) for v in r] for r in readings]
     return {"xs": [float(x) for x in xs], "ys": [float(y) for y in ys], "offsets": offsets}
+
+
+def refine_z_map(z_map, readings, step, profile):
+    """
+    The map corrected by readings from a check (ladders drawn with z_map on its own grid):
+    each reading is the error left at that point, so it is added to the offset there. The
+    readings are centred like build_z_map's, which keeps your DOWN height the reference.
+    """
+    fix = build_z_map(z_map["xs"], z_map["ys"], readings, step, profile)["offsets"]
+    offsets = [[round(a + b, 4) for a, b in zip(ra, rb)] for ra, rb in zip(z_map["offsets"], fix)]
+    return {"xs": list(z_map["xs"]), "ys": list(z_map["ys"]), "offsets": offsets}
 
 
 def _bracket(values, v):

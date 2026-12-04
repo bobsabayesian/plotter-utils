@@ -1,4 +1,5 @@
 import collections
+import copy
 import hmac
 import io
 import json
@@ -22,7 +23,7 @@ from .drawing import (bounding_box_document, document_to_svg_text, page_size_lab
 from .gcode import document_to_gcode, estimate_plot
 from .gcode_sender import GrblError, GrblStopped, connect, read_gcode
 from .job import wait_with_cancel
-from .leveling import build_z_map, down_z_at, grid_points, ladder_gcode, z_map_summary
+from .leveling import build_z_map, down_z_at, grid_points, ladder_gcode, refine_z_map, z_map_summary
 from .layers import extract_layer, layer_summaries, read_document
 from .optimize import optimize_document, split_into_parts
 
@@ -108,7 +109,8 @@ class RemoteControl:
         self._parts_lock = threading.Lock()
         self.part_sel = 0        # index of the part the Plot button draws
         self.parts_done = set()  # part indexes plotted for the current selection
-        self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step"}, awaiting readings
+        self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step", "check"}, awaiting readings
+        self._level_base = None  # for a check: the map the ladders were drawn with
         self.saved_differs = self._saved_differences()
         if self.saved_differs:
             self.message = ("The saved settings file has different " + ", ".join(self.saved_differs) +
@@ -560,44 +562,70 @@ class RemoteControl:
 
     # ---- leveling (see leveling.py) -----------------------------------------
 
-    def start_level_ladder(self, cols=5, rows=4, width_mm=None, height_mm=None, ticks=5, step=0.1, delay=None):
+    def start_level_ladder(self, cols=5, rows=4, width_mm=None, height_mm=None, ticks=5, step=0.1, delay=None,
+                           check=False):
         """Draws a tick ladder at every point of a cols x rows grid over a width x height area
-        from zero. Read the ladders and pass the counts to save_level()."""
+        from zero. Read the ladders and pass the counts to save_level().
+
+        check=True checks the current height map instead: the ladders go on the map's own grid
+        (cols, rows, width and height are ignored), each centred on the map's height there, so a
+        right map reads 0 everywhere. save_level() then adds the readings to the map."""
         self._require_ready()
-        area = self._level_area()
-        width_mm = float(width_mm or area[0])
-        height_mm = float(height_mm or area[1])
         ticks, step = int(ticks), float(step)
+        base = copy.deepcopy(self.profile.z_map) if check else None
+        if check and not base:
+            raise RemoteError("There is no height map to check: draw the leveling ladders first")
         try:
-            xs, ys = grid_points(width_mm, height_mm, cols, rows, ticks)
-            lines = ladder_gcode(self.profile, xs, ys, ticks, step, Z_RANGE)
+            if check:
+                xs, ys = list(base["xs"]), list(base["ys"])
+            else:
+                area = self._level_area()
+                xs, ys = grid_points(float(width_mm or area[0]), float(height_mm or area[1]), cols, rows, ticks)
+            lines = ladder_gcode(self.profile, xs, ys, ticks, step, Z_RANGE, z_map=base)
         except ValueError as e:
             raise RemoteError(str(e))
-        level = {"xs": xs, "ys": ys, "ticks": ticks, "step": step}
+        level = {"xs": xs, "ys": ys, "ticks": ticks, "step": step, "check": bool(check)}
 
         def done():
-            self.level = level
+            self.level, self._level_base = level, base
             self.pos = (0.0, 0.0)
-            self.message += " Read each ladder and enter the counts."
-        self._start_job("leveling ladders", lines, f"{len(xs)} x {len(ys)} points", delay, on_done=done)
+            self.message += (" Read each ladder: where the map is right it reads 0." if check
+                             else " Read each ladder and enter the counts.")
+        name = "map check ladders" if check else "leveling ladders"
+        self._start_job(name, lines, f"{len(xs)} x {len(ys)} points", delay, on_done=done)
 
     def save_level(self, readings):
         """Builds the height map from the ladder readings (rows bottom to top) and saves it."""
         if not self.level:
             raise RemoteError("Draw the leveling ladders first")
+        check = self.level.get("check")
         try:
             readings = [[float(v) for v in row] for row in readings]
-            z_map = build_z_map(self.level["xs"], self.level["ys"], readings, self.level["step"], self.profile)
+            if check:
+                z_map = refine_z_map(self._level_base, readings, self.level["step"], self.profile)
+            else:
+                z_map = build_z_map(self.level["xs"], self.level["ys"], readings, self.level["step"], self.profile)
         except (TypeError, ValueError) as e:
             raise RemoteError(f"Readings: {e}")
         self.profile.z_map = z_map
         self._save()
         sm = z_map_summary(z_map)
-        self.message = (f"Height map saved: {sm['cols']} x {sm['rows']} points, offsets {sm['min']:+.2f} to "
-                        f"{sm['max']:+.2f} Z" + ("" if self.save_path else " (not saved to disk)"))
+        flat = [v for row in readings for v in row]
+        spread = max(flat) - min(flat)
+        if check and spread == 0:
+            what = "Height map checks out: every point read the same, so the map is unchanged."
+        elif check:
+            what = (f"Height map refined: the readings spread over {spread:g} ticks. Offsets now "
+                    f"{sm['min']:+.2f} to {sm['max']:+.2f} Z. Check again to confirm.")
+        else:
+            what = (f"Height map saved: {sm['cols']} x {sm['rows']} points, offsets {sm['min']:+.2f} to "
+                    f"{sm['max']:+.2f} Z")
+        self.message = what + ("" if self.save_path else " (not saved to disk)")
 
     def clear_level(self):
         self.profile.z_map = None
+        if self.level and self.level.get("check"):  # those readings were relative to the map just cleared
+            self.level = self._level_base = None
         self._save()
         self.message = "Height map cleared: the pen uses one down height everywhere."
 
@@ -791,7 +819,7 @@ class RemoteControl:
                     "/api/plot": lambda: remote.start_plot(body.get("delay")),
                     "/api/level_ladder": lambda: remote.start_level_ladder(
                         body.get("cols", 5), body.get("rows", 4), body.get("width_mm"), body.get("height_mm"),
-                        body.get("ticks", 5), body.get("step", 0.1), body.get("delay")),
+                        body.get("ticks", 5), body.get("step", 0.1), body.get("delay"), bool(body.get("check"))),
                     "/api/level_save": lambda: remote.save_level(body["readings"]),
                     "/api/level_clear": remote.clear_level,
                     "/api/part": lambda: remote.select_part(body["part"]),
@@ -1051,8 +1079,10 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <label>Tick step (Z)<input id="lvstep" class="num" type="number" min="0.01" max="1" step="0.01" value="0.1" inputmode="decimal"></label></div>
 <button id="ladder" style="width:100%">Draw leveling ladders</button>
 <div class="kv">Load a dry-erase pen and set zero at your marked origin. At each grid point this draws a row of ticks, each pressing a little harder than the one before (lightest on the left). The long tick is your saved DOWN height.</div>
+<button id="checklevel" style="width:100%;margin-top:10px" hidden>Check height map</button>
+<div class="kv" id="checkhelp" hidden>Draws the ladders again on the map's own points (the columns, rows and size above are ignored), each long tick at the map's height there. If the map is right, every ladder reads 0. Any other reading is the error left at that point and is added to the map when you save. Repeat until they all read about the same.</div>
 <div id="readbox" hidden>
-<div class="kv">For each point, count from the long tick to the <b>first tick with a solid line</b>: right is +, left is −, the long tick itself is 0. The grid is laid out as you see the board (Y+ at the top).</div>
+<div class="kv" id="readhelp">For each point, count from the long tick to the <b>first tick with a solid line</b>: right is +, left is −, the long tick itself is 0. The grid is laid out as you see the board (Y+ at the top).</div>
 <div id="readgrid"></div>
 <button id="savelevel" class="primary" style="width:100%">Save height map</button></div>
 <button id="clearlevel" style="width:100%;margin-top:10px">Clear height map</button></section>
@@ -1161,7 +1191,10 @@ function renderLevel(s){
   b.textContent=m?'On: '+m.cols+' × '+m.rows+' points over '+m.width_mm.toFixed(0)+' × '+m.height_mm.toFixed(0)+' mm, offsets '+(m.min>=0?'+':'')+m.min.toFixed(2)+' to '+(m.max>=0?'+':'')+m.max.toFixed(2)+' Z':'Off: one down height everywhere.';
   $('zmapinfo').append('Height map: ',b);
   if(m&&s.pen_z===s.down_here&&s.pos)$('zmapinfo').append(' Pen down here is Z'+s.down_here+'.');
-  $('clearlevel').hidden=!m;$('readbox').hidden=!s.level;
+  $('clearlevel').hidden=$('checklevel').hidden=$('checkhelp').hidden=!m;$('readbox').hidden=!s.level;
+  const chk=!!(s.level&&s.level.check);
+  $('savelevel').textContent=chk?'Add readings to the height map':'Save height map';
+  $('readhelp').firstChild.textContent=chk?'Checking the map. For each point, count from the long tick to the ':'For each point, count from the long tick to the ';
   const sig=JSON.stringify(s.level);
   if(s.level&&sig!==lvSig){lvSig=sig;const g=$('readgrid'),L=s.level;g.innerHTML='';
     g.style.gridTemplateColumns='auto repeat('+L.xs.length+',1fr)';
@@ -1212,6 +1245,7 @@ $('tickdn').onclick=()=>tickStep(-0.5);$('tickup').onclick=()=>tickStep(0.5);
 $('delay').oninput=()=>render(S);
 $('stop').onclick=()=>act('/api/stop',{});
 $('ladder').onclick=()=>confirm('Draw leveling ladders over '+$('lvw').value+' × '+$('lvh').value+' mm from zero? Load a dry-erase pen first.')&&act('/api/level_ladder',{cols:+$('lvcols').value,rows:+$('lvrows').value,width_mm:+$('lvw').value,height_mm:+$('lvh').value,ticks:+$('lvticks').value,step:+$('lvstep').value,delay:+$('delay').value||0});
+$('checklevel').onclick=()=>confirm('Draw check ladders on the height map\'s '+S.z_map.cols+' × '+S.z_map.rows+' points? Load a dry-erase pen first.')&&act('/api/level_ladder',{check:true,ticks:+$('lvticks').value,step:+$('lvstep').value,delay:+$('delay').value||0});
 $('savelevel').onclick=()=>{const L=S.level,R=L.ys.map(()=>L.xs.map(()=>null));let missing=0;
   for(const inp of document.querySelectorAll('#readgrid input')){if(inp.value===''){missing++;continue}R[+inp.dataset.r][+inp.dataset.c]=+inp.value}
   if(missing){$('msg').textContent='Enter a count for every point ('+missing+' empty).';return}
