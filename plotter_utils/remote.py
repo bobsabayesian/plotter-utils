@@ -38,7 +38,6 @@ MAX_JOG_MM = 100
 CONNECTION_FIELDS = {"name", "test_mode", "port", "baud", "agent_url", "agent_token"}
 Z_RANGE = (0, 9)
 
-
 def qr_svg(text, scale=6):
     """
     Returns a QR code for `text` as an SVG string (black on white with a quiet border,
@@ -51,7 +50,6 @@ def qr_svg(text, scale=6):
                                      dark="#000", light="#fff", xmldecl=False, svgns=True)
     return buf.getvalue().decode()
 
-
 def _in_notebook():
     try:
         from IPython import get_ipython
@@ -59,10 +57,8 @@ def _in_notebook():
     except ImportError:
         return False
 
-
 class RemoteError(Exception):
     """Raised for requests the server refuses; the message is shown on the page."""
-
 
 class RemoteControl:
     """
@@ -112,6 +108,9 @@ class RemoteControl:
         self.needs_unlock = False  # True after a STOP or alarm, until unlock() succeeds
         self._parts = None       # cached plot parts for the current selection (see _plot_parts)
         self._parts_lock = threading.Lock()
+        self._parts_jobs = set()  # selection keys being worked out in the background
+        self._parts_job_lock = threading.Lock()
+        self._parts_failed = None  # the key whose parts could not be worked out
         self.part_sel = 0        # index of the part the Plot button draws
         self.parts_done = set()  # part indexes plotted for the current selection
         self.level = None  # the last tick-ladder grid drawn: {"xs", "ys", "ticks", "step", "check"}, awaiting readings
@@ -140,7 +139,7 @@ class RemoteControl:
             "paper_mm": self.paper, "art_mm": self.art_mm,
             "z_range": Z_RANGE, "start_delay_s": self.profile.start_delay_s,
             "needs_unlock": self.needs_unlock, "layers_done": sorted(self.layers_done),
-            "down_here": self._down_here(), "z_map": z_map_summary(p.z_map), "level": self.level,
+            "down_here": self._down_here(), "z_map": z_map_summary(p.z_map), "z_map_grid": p.z_map, "level": self.level,
             "level_area_mm": self._level_area(),
             **self._parts_state(),
             "max_paths_per_part": p.max_paths_per_part,
@@ -205,7 +204,7 @@ class RemoteControl:
         if not (self.file and self.file.lower().endswith(".svg")):
             return None
         p = self.profile
-        key = (self.file, self.layer_sel, self.rotation, self.optimize, p.max_paths_per_part)
+        key = self._parts_key()
         with self._parts_lock:
             if self._parts is None or self._parts["key"] != key:
                 try:
@@ -218,25 +217,53 @@ class RemoteControl:
                                "est_key": None, "est": None}
                 self.part_sel, self.parts_done = 0, set()
             parts = self._parts
-            est_key = (p.pen_settle_s, p.draw_feed)
+            est_key = self._est_key()
             if parts["est_key"] != est_key:
                 parts["est"] = [estimate_plot(d, p) for d in parts["docs"]]
                 parts["est_key"] = est_key
             return parts
 
+    def _parts_key(self):
+        return (self.file, self.layer_sel, self.rotation, self.optimize, self.profile.max_paths_per_part)
+
+    def _est_key(self):
+        return (self.profile.pen_settle_s, self.profile.draw_feed)
+
+    def _prepare_parts(self, key):
+        """Works out the parts for `key` on a background thread (once), so the state the page
+        polls never waits for a large file to be optimized."""
+        with self._parts_job_lock:
+            if key in self._parts_jobs:
+                return
+            self._parts_jobs.add(key)
+
+        def run():
+            try:
+                self._plot_parts()
+            except Exception:  # e.g. the layer is gone: show no parts rather than retry every poll
+                self._parts_failed = key
+            finally:
+                with self._parts_job_lock:
+                    self._parts_jobs.discard(key)
+        threading.Thread(target=run, daemon=True, name="plot-parts").start()
+
     def _parts_state(self):
-        try:
-            parts = self._plot_parts()
-        except RemoteError:
-            parts = None
-        if parts is None:
-            return {"parts": [], "part": 0, "plot_minutes": None}
+        empty = {"parts": [], "part": 0, "plot_minutes": None, "parts_pending": False}
+        if not (self.file and self.file.lower().endswith(".svg")):
+            return empty
+        key, parts = self._parts_key(), self._parts
+        if parts is None or parts["key"] != key or parts["est_key"] != self._est_key():
+            if self._parts_failed == key:
+                return empty
+            self._prepare_parts(key)
+            return {**empty, "parts_pending": True}
         est = parts["est"]
         return {
             "parts": [{"paths": e["paths"], "minutes": round(e["seconds"] / 60, 1), "done": i in self.parts_done}
                       for i, e in enumerate(est)] if len(est) > 1 else [],
             "part": self.part_sel,
             "plot_minutes": round(sum(e["seconds"] for e in est) / 60, 1),
+            "parts_pending": False,
         }
 
     def select_part(self, part):
@@ -298,6 +325,7 @@ class RemoteControl:
         self.paper = self._paper_from_file()
         self.layers_done = set()
         self._parts = None  # the same path may hold new content
+        self._parts_failed = None
         self._doc_cache = None
         self._load_layers()
         self.message = f"File set: {os.path.basename(path)}"
@@ -677,6 +705,8 @@ class RemoteControl:
             raise RemoteError(f"Readings: {e}")
         self.profile.z_map = z_map
         self._save()
+        if check:  # these readings are now in the map: adding them again would double them
+            self.level = self._level_base = None
         sm = z_map_summary(z_map)
         flat = [v for row in readings for v in row]
         spread = max(flat) - min(flat)
@@ -969,12 +999,10 @@ class RemoteControl:
             self.httpd.shutdown()
             self.httpd.server_close()
 
-
 def _is_lock(err):
     """True when a controller error means GRBL is alarmed/locked and needs $X."""
     text = str(err)
     return "ALARM" in text or "error:9" in text
-
 
 def _lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -986,7 +1014,6 @@ def _lan_ip():
     finally:
         s.close()
 
-
 def _check_token(token):
     """A fixed token goes into the page's URL, so it must be URL-safe and not trivially short."""
     token = str(token)
@@ -994,7 +1021,6 @@ def _check_token(token):
         raise ValueError("token must be at least 6 characters of letters, digits, '-', '_', '.' or '~' "
                          "(it is part of the page's URL)")
     return token
-
 
 def serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000, optimize=True,
                  tick_length="2mm", allow_laser=False, save_path=None, show_qr=True, token=None):
@@ -1037,7 +1063,6 @@ def serve_remote(profile, file=None, connection=None, host="0.0.0.0", port=8000,
           "'bad token' text = network is fine, a spinner = the tablet can't reach this machine.")
     return remote
 
-
 PAGE = r"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -1066,7 +1091,7 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 img{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;margin-top:8px}
 #stop{position:fixed;left:16px;right:16px;bottom:max(16px,env(safe-area-inset-bottom));min-height:64px;font-size:20px;font-weight:700;background:var(--stop);border-color:var(--stop);color:#fff;z-index:9}
 nav.tabs{display:flex;gap:6px;background:var(--line);padding:4px;border-radius:12px;margin:6px 0 2px}
-nav.tabs button{flex:1;min-height:40px;border:0;background:transparent;font-weight:600;color:var(--mute)}
+nav.tabs button{flex:1;min-height:40px;border:0;background:transparent;font-weight:600;color:var(--mute);padding:0 6px;white-space:nowrap}
 nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.15)}
 .big button{min-height:64px;font-size:19px;font-weight:600}
 .row button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
@@ -1083,11 +1108,13 @@ nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px 
 #partbox{margin-top:10px}#parts{display:flex;flex-wrap:wrap;gap:8px}#parts button{flex:0 0 auto;min-width:64px}
 #parts button.done{color:var(--ok)}#parts button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;border:1px solid var(--line);padding:0 6px;background:var(--card);color:var(--ink);width:100%}
-.lvset{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px 10px;margin:8px 0}.lvset label{font-size:14px;color:var(--mute)}
-#readgrid{display:grid;gap:6px;margin:8px 0}#readgrid span{font-size:12px;color:var(--mute);text-align:center;align-self:center}
+.lvset{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px 10px;margin:8px 0}.lvset label{font-size:14px;color:var(--mute);display:flex;flex-direction:column;justify-content:flex-end}
+#readgrid,#mapview{display:grid;gap:6px;margin:8px 0}#readgrid span,#mapview span{font-size:12px;color:var(--mute);text-align:center;align-self:center}
+#mapview .mc{min-height:44px;display:flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:11px;font-size:15px;font-variant-numeric:tabular-nums;color:var(--ink)}
+#lvmodes{margin-top:10px}
 </style></head><body>
 <header><h1>Plotter Remote</h1><span id="mode" class="badge"></span></header>
-<nav class="tabs"><button data-t="main">Plot</button><button data-t="adv">Advanced</button></nav>
+<nav class="tabs"><button data-t="main">Plot</button><button data-t="level">Height map</button><button data-t="adv">Advanced</button></nav>
 <section><h2>Status</h2><div id="msg">…</div><div id="bar"><i></i></div>
 <div class="kv">Position from zero: <b id="pos">not set</b></div></section>
 <section id="differs" hidden><h2>Saved settings not loaded</h2>
@@ -1118,6 +1145,43 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <button id="plot" class="primary" style="width:100%;margin-top:10px;min-height:64px;font-size:19px">Plot</button></section>
 </div>
 
+<div data-tab="level" hidden>
+<section><h2>Height map</h2>
+<div class="kv" id="zmapinfo"></div>
+<div class="row steps" id="lvmodes"><button data-m="draw">Draw</button><button data-m="check">Check</button><button data-m="view">View</button></div>
+<div class="kv" id="lvzero" hidden>Set zero at your marked origin first (Plot tab): the map is in zero's coordinates, so always zero at the same spot.</div></section>
+
+<section data-lv="draw"><h2>Draw a new map</h2>
+<div class="lvset">
+<label>Columns<input id="lvcols" class="num" type="number" min="2" max="12" value="5" inputmode="numeric"></label>
+<label>Rows<input id="lvrows" class="num" type="number" min="2" max="12" value="4" inputmode="numeric"></label>
+<label>Ticks each side<input id="lvticks" class="num" type="number" min="2" max="10" value="5" inputmode="numeric"></label>
+<label>Width (mm)<input id="lvw" class="num" type="number" min="20" inputmode="decimal"></label>
+<label>Height (mm)<input id="lvh" class="num" type="number" min="20" inputmode="decimal"></label>
+<label>Tick step (Z)<input id="lvstep" class="num" type="number" min="0.01" max="1" step="0.01" value="0.1" inputmode="decimal"></label></div>
+<button id="ladder" class="primary" style="width:100%">Draw leveling ladders</button>
+<div class="kv">Load a dry-erase pen. At each grid point this draws a row of ticks, each pressing a little harder than the one before (lightest on the left). The long tick is your saved DOWN height. Saving the readings replaces the current map.</div></section>
+
+<section data-lv="check"><h2>Check the map</h2>
+<div id="checkbox">
+<div class="lvset">
+<label>Ticks each side<input id="lvcticks" class="num" type="number" min="2" max="10" value="5" inputmode="numeric"></label>
+<label>Tick step (Z)<input id="lvcstep" class="num" type="number" min="0.01" max="1" step="0.01" value="0.05" inputmode="decimal"></label></div>
+<button id="checklevel" class="primary" style="width:100%">Draw check ladders</button>
+<div class="kv">Draws a ladder at each of the map's points, with the long tick at the map's height there. If the map is right, every ladder reads 0. Any other reading is the error left at that point, and it is added to the map when you save. Repeat until they all read about the same.</div></div>
+<div class="kv" id="nocheck">There is no height map to check yet. Draw one first.</div></section>
+
+<section id="readbox" hidden><h2 id="readtitle">Readings</h2>
+<div class="kv" id="readhelp">For each point, count from the long tick to the <b>first tick with a solid line</b>: right is +, left is −, the long tick itself is 0. The grid is laid out as you see the board (Y+ at the top).</div>
+<div id="readgrid"></div>
+<button id="savelevel" class="primary" style="width:100%">Save height map</button></section>
+
+<section data-lv="view"><h2>Current map</h2>
+<div id="mapview"></div>
+<div class="kv" id="mapnote"></div>
+<button id="clearlevel" style="width:100%;margin-top:10px">Clear height map</button></section>
+</div>
+
 <div data-tab="adv" hidden>
 <section><h2>Saved settings</h2>
 <div class="kv" id="saveinfo"></div>
@@ -1145,26 +1209,6 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <button id="savesettle" style="flex:0 0 90px">Save</button></div>
 <button id="testline" style="width:100%;margin-top:10px">Draw 10 mm test line</button>
 <div class="kv">Pause after each pen move, so the pen has landed before it moves. If marks come out as dots, raise it. The test line goes 10 mm along +X from where the pen is.</div></section>
-
-<section><h2>Leveling (height map)</h2>
-<div class="kv" id="zmapinfo"></div>
-<div class="lvset">
-<label>Columns<input id="lvcols" class="num" type="number" min="2" max="12" value="5" inputmode="numeric"></label>
-<label>Rows<input id="lvrows" class="num" type="number" min="2" max="12" value="4" inputmode="numeric"></label>
-<label>Ticks each side<input id="lvticks" class="num" type="number" min="2" max="10" value="5" inputmode="numeric"></label>
-<label>Width (mm)<input id="lvw" class="num" type="number" min="20" inputmode="decimal"></label>
-<label>Height (mm)<input id="lvh" class="num" type="number" min="20" inputmode="decimal"></label>
-<label>Tick step (Z)<input id="lvstep" class="num" type="number" min="0.01" max="1" step="0.01" value="0.1" inputmode="decimal"></label></div>
-<button id="ladder" style="width:100%">Draw leveling ladders</button>
-<div class="kv">Load a dry-erase pen and set zero at your marked origin. At each grid point this draws a row of ticks, each pressing a little harder than the one before (lightest on the left). The long tick is your saved DOWN height.</div>
-<button id="checklevel" style="width:100%;margin-top:10px" hidden>Check height map</button>
-<div class="kv" id="checkhelp" hidden>Draws the ladders again on the map's own points (the columns, rows and size above are ignored), each long tick at the map's height there. If the map is right, every ladder reads 0. Any other reading is the error left at that point and is added to the map when you save. Repeat until they all read about the same.</div>
-<div id="readbox" hidden>
-<div class="kv" id="readhelp">For each point, count from the long tick to the <b>first tick with a solid line</b>: right is +, left is −, the long tick itself is 0. The grid is laid out as you see the board (Y+ at the top).</div>
-<div id="readgrid"></div>
-<button id="savelevel" class="primary" style="width:100%">Save height map</button></div>
-<button id="clearlevel" style="width:100%;margin-top:10px">Clear height map</button></section>
-
 <section><h2>Jog</h2>
 <div class="row steps" id="steps"><button data-s="1">1 mm</button><button data-s="5">5 mm</button><button data-s="10" class="on">10 mm</button><button data-s="50">50 mm</button></div>
 <div class="pad">
@@ -1204,10 +1248,10 @@ input.num{min-height:44px;font:inherit;text-align:center;border-radius:11px;bord
 <button id="stop">STOP</button>
 <script>
 const T=new URLSearchParams(location.search).get('token');
-let step=10,zstep=0.5,S={},delaySet=false,maxSet=false,partSig='',lvSet=false,lvSig='',tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
+let step=10,zstep=0.5,S={},lvMode=null,mapSig='',delaySet=false,maxSet=false,partSig='',lvSet=false,lvSig='',tickSet=false,settleSet=false,outlineSel='page',outlineSig='',layerSig='',previewKey='',zq=Promise.resolve();
 const $=id=>document.getElementById(id);
 const setText=(sel,t)=>document.querySelectorAll(sel).forEach(e=>e.textContent=t);
-function showTab(t){if(t!=='adv')t='main';localStorage.setItem('plotterTab',t);
+function showTab(t){if(t!=='adv'&&t!=='level')t='main';localStorage.setItem('plotterTab',t);
   for(const d of document.querySelectorAll('[data-tab]'))d.hidden=d.dataset.tab!==t;
   for(const b of document.querySelectorAll('nav.tabs button'))b.classList.toggle('on',b.dataset.t===t)}
 for(const b of document.querySelectorAll('nav.tabs button'))b.onclick=()=>{showTab(b.dataset.t);scrollTo(0,0)};
@@ -1235,7 +1279,7 @@ function render(s){S=s;
   const np=(s.parts||[]).length,part=np>1?'&part='+s.part:'';
   const pk=s.has_preview?s.file+'|'+s.layer+'|'+s.rotation+'|'+np+part:'';
   if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/preview.png?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+part+'&k='+Date.now()}
-  for(const b of document.querySelectorAll('button:not(#stop):not(nav.tabs button)'))b.disabled=!!s.busy;
+  for(const b of document.querySelectorAll('button:not(#stop):not(nav.tabs button):not(#lvmodes button)'))b.disabled=!!s.busy;
   const fmt=m=>m?m[0].toFixed(1)+' × '+m[1].toFixed(1)+' mm ('+(m[0]/25.4).toFixed(1)+' × '+(m[1]/25.4).toFixed(1)+' in)':'unknown';
   $('outlinebox').hidden=!s.has_preview;$('nooutline').hidden=!!s.has_preview;
   const OPTS=s.batch?[['cards','Each card'],['card_art','Card artwork'],['page','Sheet edge']]:[['page','Paper edge'],['art','Artwork box']];
@@ -1249,7 +1293,7 @@ function render(s){S=s;
   const notes=[];if(s.rotation)notes.push('Rotated '+s.rotation+'° (set on Advanced).');
   const dl=+$('delay').value||0;if(dl>0)notes.push('Starts after a '+dl+' s delay (set on Advanced).');
   $('notes').textContent=notes.join(' ');
-  $('plot').disabled=!!s.busy||!s.file}
+  $('plot').disabled=!!s.busy||!s.file||!!s.parts_pending}
 const mins=m=>m>=90?(m/60).toFixed(1)+' h':Math.max(1,Math.round(m))+' min';
 function renderParts(s){
   const P=s.parts||[];$('partbox').hidden=P.length<2;
@@ -1261,16 +1305,22 @@ function renderParts(s){
   const cur=P[s.part];
   $('partinfo').textContent=cur?'Part '+(s.part+1)+' of '+P.length+': '+cur.paths.toLocaleString()+' paths, about '+mins(cur.minutes)+'. All parts: about '+mins(s.plot_minutes)+'.':'';
   if(P.length>1)$('plot').textContent+=' · part '+(s.part+1)+' of '+P.length;
-  else if(s.plot_minutes!=null&&s.file)$('plot').textContent+=' · about '+mins(s.plot_minutes)}
+  else if(s.plot_minutes!=null&&s.file)$('plot').textContent+=' · about '+mins(s.plot_minutes);
+  if(s.parts_pending)$('plot').textContent+=' · preparing…'}
 function renderLevel(s){
   if(!lvSet){$('lvw').value=s.level_area_mm[0];$('lvh').value=s.level_area_mm[1];lvSet=true}
-  const m=s.z_map;
+  const m=s.z_map,chk=!!(s.level&&s.level.check);
+  if(!lvMode)lvMode=s.level?(chk?'check':'draw'):(m?'view':'draw');
+  for(const b of document.querySelectorAll('#lvmodes button'))b.classList.toggle('on',b.dataset.m===lvMode);
+  for(const d of document.querySelectorAll('[data-lv]'))d.hidden=d.dataset.lv!==lvMode;
   $('zmapinfo').innerHTML='';const b=document.createElement('b');
   b.textContent=m?'On: '+m.cols+' × '+m.rows+' points over '+m.width_mm.toFixed(0)+' × '+m.height_mm.toFixed(0)+' mm, offsets '+(m.min>=0?'+':'')+m.min.toFixed(2)+' to '+(m.max>=0?'+':'')+m.max.toFixed(2)+' Z':'Off: one down height everywhere.';
   $('zmapinfo').append('Height map: ',b);
   if(m&&s.pen_z===s.down_here&&s.pos)$('zmapinfo').append(' Pen down here is Z'+s.down_here+'.');
-  $('clearlevel').hidden=$('checklevel').hidden=$('checkhelp').hidden=!m;$('readbox').hidden=!s.level;
-  const chk=!!(s.level&&s.level.check);
+  $('lvzero').hidden=!!s.pos||lvMode==='view';
+  $('checkbox').hidden=!m;$('nocheck').hidden=!!m;$('clearlevel').hidden=!m;
+  $('readbox').hidden=!s.level||lvMode!==(chk?'check':'draw');
+  $('readtitle').textContent=chk?'Check readings':'Readings';
   $('savelevel').textContent=chk?'Add readings to the height map':'Save height map';
   $('readhelp').firstChild.textContent=chk?'Checking the map. For each point, count from the long tick to the ':'For each point, count from the long tick to the ';
   const sig=JSON.stringify(s.level);
@@ -1280,7 +1330,22 @@ function renderLevel(s){
       L.xs.forEach((x,i)=>{const inp=document.createElement('input');inp.className='num';inp.type='number';inp.step='1';
         inp.dataset.r=j;inp.dataset.c=i;inp.placeholder='?';inp.title='X'+x.toFixed(0)+' Y'+L.ys[j].toFixed(0);g.appendChild(inp)})}
     g.appendChild(document.createElement('span'));
-    L.xs.forEach(x=>{const lab=document.createElement('span');lab.textContent='X'+x.toFixed(0);g.appendChild(lab)})}}
+    L.xs.forEach(x=>{const lab=document.createElement('span');lab.textContent='X'+x.toFixed(0);g.appendChild(lab)})}
+  renderMap(s)}
+function renderMap(s){
+  const G=s.z_map_grid,press=s.pen_down_z>=s.pen_up_z?1:-1,box=$('mapview');
+  const sig=JSON.stringify([G,press,s.pen_down_z]);if(sig===mapSig)return;mapSig=sig;box.innerHTML='';
+  if(!G){box.style.gridTemplateColumns='';$('mapnote').textContent='No height map yet: the pen uses one DOWN height everywhere. Use Draw to make one.';return}
+  const big=Math.max(1e-9,...G.offsets.flat().map(Math.abs));
+  box.style.gridTemplateColumns='auto repeat('+G.xs.length+',1fr)';
+  for(let j=G.ys.length-1;j>=0;j--){const lab=document.createElement('span');lab.textContent='Y'+G.ys[j].toFixed(0);box.appendChild(lab);
+    G.xs.forEach((x,i)=>{const v=G.offsets[j][i],c=document.createElement('div');c.className='mc';
+      c.textContent=(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2);c.title='X'+x.toFixed(0)+' Y'+G.ys[j].toFixed(0)+': Z'+(s.pen_down_z+v).toFixed(2);
+      const a=v?0.12+0.5*Math.abs(v)/big:0;if(a)c.style.background=v*press>0?'rgba(230,120,20,'+a+')':'rgba(40,120,230,'+a+')';
+      box.appendChild(c)})}
+  box.appendChild(document.createElement('span'));
+  G.xs.forEach(x=>{const lab=document.createElement('span');lab.textContent='X'+x.toFixed(0);box.appendChild(lab)});
+  $('mapnote').textContent='Z added to your DOWN height (Z'+s.pen_down_z+') at each point, laid out as you see the board (Y+ at the top). Orange: the pen goes deeper there (the surface is lower). Blue: it stays higher (the surface is higher). Between points the height is blended.'}
 function renderLayers(s){
   const L=s.layers||[],done=new Set((s.layers_done||[]).map(String)),box=$('layers');
   const items=L.length>1?[{id:'all',name:'All layers',pen:'one pen',paths:L.reduce((a,l)=>a+l.paths,0)}].concat(L):L;
@@ -1323,11 +1388,12 @@ $('tickdn').onclick=()=>tickStep(-0.5);$('tickup').onclick=()=>tickStep(0.5);
 $('delay').oninput=()=>render(S);
 $('stop').onclick=()=>act('/api/stop',{});
 $('ladder').onclick=()=>confirm('Draw leveling ladders over '+$('lvw').value+' × '+$('lvh').value+' mm from zero? Load a dry-erase pen first.')&&act('/api/level_ladder',{cols:+$('lvcols').value,rows:+$('lvrows').value,width_mm:+$('lvw').value,height_mm:+$('lvh').value,ticks:+$('lvticks').value,step:+$('lvstep').value,delay:+$('delay').value||0});
-$('checklevel').onclick=()=>confirm('Draw check ladders on the height map\'s '+S.z_map.cols+' × '+S.z_map.rows+' points? Load a dry-erase pen first.')&&act('/api/level_ladder',{check:true,ticks:+$('lvticks').value,step:+$('lvstep').value,delay:+$('delay').value||0});
+$('checklevel').onclick=()=>confirm('Draw check ladders on the height map\'s '+S.z_map.cols+' × '+S.z_map.rows+' points? Load a dry-erase pen first.')&&act('/api/level_ladder',{check:true,ticks:+$('lvcticks').value,step:+$('lvcstep').value,delay:+$('delay').value||0});
+for(const b of document.querySelectorAll('#lvmodes button'))b.onclick=()=>{lvMode=b.dataset.m;renderLevel(S)};
 $('savelevel').onclick=()=>{const L=S.level,R=L.ys.map(()=>L.xs.map(()=>null));let missing=0;
   for(const inp of document.querySelectorAll('#readgrid input')){if(inp.value===''){missing++;continue}R[+inp.dataset.r][+inp.dataset.c]=+inp.value}
   if(missing){$('msg').textContent='Enter a count for every point ('+missing+' empty).';return}
-  act('/api/level_save',{readings:R})};
+  api('/api/level_save',{readings:R}).then(s=>{lvMode='view';render(s);scrollTo(0,0)}).catch(()=>{})};
 for(const b of document.querySelectorAll('button.reload'))b.onclick=()=>act('/api/reload_saved',{});
 $('savemaxpaths').onclick=()=>act('/api/max_paths',{n:+$('maxpaths').value||0});
 $('clearlevel').onclick=()=>confirm('Clear the height map and use one down height everywhere?')&&act('/api/level_clear',{});

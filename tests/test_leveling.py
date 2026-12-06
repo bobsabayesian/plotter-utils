@@ -174,6 +174,10 @@ def test_remote_checks_and_refines_the_map(remote):
 
     state = remote.call("/api/level_save", {"readings": [[0, 0], [0, 0]]})[1]
     assert "checks out" in state["message"] and remote.profile.z_map == first
+    assert state["level"] is None  # added once: saving them again would double them
+    assert remote.call("/api/level_save", {"readings": [[0, 0], [0, 0]]})[0] == 409
+    remote.call("/api/level_ladder", {"check": True, "ticks": 2, "step": 0.1})
+    remote.wait_idle()
     state = remote.call("/api/level_save", {"readings": [[1, -1], [1, -1]]})[1]
     assert "refined" in state["message"]
     assert pu.MachineProfile.load(remote.save_path).z_map["offsets"] == [[0.0, 0.0], [0.0, 0.0]]

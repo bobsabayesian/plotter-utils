@@ -54,23 +54,41 @@ def test_both_tabs_render_without_script_errors(remote, page):
     assert page.errors == []
 
 
-def test_check_height_map_from_the_page(remote, page):
+def test_height_map_tab_draw_check_and_view(remote, page):
     remote.set_zero()
     page.goto(f"http://127.0.0.1:{remote.port}/?token={remote.token}")
-    page.click("nav.tabs button[data-t=adv]")
-    assert not page.is_visible("#checklevel")  # nothing to check yet
-    remote.profile.z_map = {"xs": [20.0, 120.0], "ys": [20.0, 120.0], "offsets": [[0, 0.2], [0, 0.2]]}
-    page.wait_for_selector("#checklevel", state="visible")
+    page.click("nav.tabs button[data-t=level]")
+    page.wait_for_selector("#lvmodes button.on[data-m=draw]")  # no map yet: start on Draw
+    page.click("#lvmodes button[data-m=check]")
+    assert page.is_visible("#nocheck") and not page.is_visible("#checklevel")
+
+    page.click("#lvmodes button[data-m=draw]")
+    page.fill("#lvcols", "2")
+    page.fill("#lvrows", "2")
+    page.click("#ladder")
+    page.wait_for_selector("#readbox", state="visible")
+    for inp, v in zip(page.query_selector_all("#readgrid input"), ["0", "2", "0", "2"]):
+        inp.fill(v)
+    page.click("#savelevel")
+    page.wait_for_selector("#lvmodes button.on[data-m=view]")  # saving switches to View
+    assert page.is_visible("#mapview") and not page.is_visible("#readbox")
+    assert len(page.query_selector_all("#mapview .mc")) == 4
+    assert "+0.10" in page.inner_text("#mapview") and "−0.10" in page.inner_text("#mapview")
+
+    page.click("#lvmodes button[data-m=check]")
     page.click("#checklevel")
     page.wait_for_selector("#readbox", state="visible")
-    assert page.dialogs and "2 × 2 points" in page.dialogs[0]
-    assert remote.state()["level"]["check"]
+    assert "2 × 2 points" in page.dialogs[-1] and remote.state()["level"]["check"]
     assert page.inner_text("#savelevel") == "Add readings to the height map"
     assert "Checking the map" in page.inner_text("#readhelp")
+    page.click("#lvmodes button[data-m=draw]")
+    assert not page.is_visible("#readbox")  # check readings belong to Check
+    page.click("#lvmodes button[data-m=check]")
     for inp in page.query_selector_all("#readgrid input"):
         inp.fill("0")
     page.click("#savelevel")
-    page.wait_for_function("document.getElementById('msg').textContent.includes('checks out')")
+    page.wait_for_selector("#lvmodes button.on[data-m=view]")
+    assert "checks out" in page.inner_text("#msg")
     assert page.errors == []
 
 

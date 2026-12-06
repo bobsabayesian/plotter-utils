@@ -548,7 +548,7 @@ remote = pu.serve_remote(profile, file="layerfile/00_Red_Box_ff0000.svg", save_p
 
 The cell returns immediately; the server runs on a background thread.
 
-The page has two tabs (it remembers the one you used last), and **STOP** is always visible.
+The page has three tabs, **Plot**, **Height map** and **Advanced** (it remembers the one you used last), and **STOP** is always visible.
 
 **Plot tab** (the everyday controls):
 
@@ -556,18 +556,27 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 |---|---|
 | **Pen** | Large **Pen up / Pen down** buttons that go to the stored heights; the one the pen is at is highlighted. |
 | **Zero** | **Set zero here** (`G92 X0 Y0`) and **Go to zero**, which returns the raised pen to that point in a straight line. The status card shows an estimated position from zero. |
-| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. With **Split long plots** set, a plot with more paths is shown as numbered parts under the layers: **Plot** draws the selected part, the preview shows only that part at its place on the page, a finished part gets a ✓, and the selection moves to the next part (same pen, no re-zeroing). The layer is marked done once every part is. The Plot button shows the estimated time, including pen lifts. The preview is a PNG drawn on the Pi (whole file and every layer in the background as soon as a file is loaded or rotated, parts when first shown), so even a stipple file with 100,000+ paths shows at once; the file is parsed once and kept until it changes. |
+| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. With **Split long plots** set, a plot with more paths is shown as numbered parts under the layers: **Plot** draws the selected part, the preview shows only that part at its place on the page, a finished part gets a ✓, and the selection moves to the next part (same pen, no re-zeroing). The layer is marked done once every part is. The Plot button shows the estimated time, including pen lifts. The preview is a PNG drawn on the Pi (whole file and every layer in the background as soon as a file is loaded or rotated, parts when first shown), so even a stipple file with 100,000+ paths shows at once; the file is parsed once and kept until it changes. Optimizing and splitting a large layer runs in the background: until it is done the button reads "preparing…" and waits, but the page stays responsive. |
 | **Machine locked** | Appears only when the controller needs unlocking: after STOP mid-move or an alarm, or when it refuses a move with `error:9`. Sends `$X` after a confirmation. Position stays unknown, so set zero again afterwards. |
+
+**Height map tab** (see [Leveling](#leveling-a-height-map-for-an-uneven-bed)): the map's status, and three modes.
+
+| Mode | What it does |
+|---|---|
+| **Draw** | Grid, area, ticks and tick step; **Draw leveling ladders**, then type the counts and **Save height map** (replaces the current map). |
+| **Check** | **Draw check ladders** on the map's own points, at the map's heights; type the counts and **Add readings to the height map**. Only shown with a map. |
+| **View** | The map as a grid laid out like the board: the Z offset at each point, orange where the pen goes deeper (surface lower), blue where it stays higher. **Clear height map** is here. |
+
+Saving readings in Draw or Check switches to View. The tab opens on View when there is a map (on Draw otherwise, or on the mode whose readings are waiting). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset.
 
 **Advanced tab:**
 
 | Section | What it does |
 |---|---|
 | **Split long plots** | Most paths per part (`profile.max_paths_per_part`; 0 = never split), saved with the profile. 2,000–5,000 is a good range. Changing the layer, file, rotation or this number starts the parts over. |
-| **Saved settings** | Shows the `save_path` file. **Reload saved settings** reads pen heights, height map, settle time and the rest back from it; the port, test mode and agent stay as they are. If the server starts with settings that differ from the file (for example a profile built in the cell instead of loaded), a warning box with the same button appears on both tabs, because the next save would overwrite the file. |
+| **Saved settings** | Shows the `save_path` file. **Reload saved settings** reads pen heights, height map, settle time and the rest back from it; the port, test mode and agent stay as they are. If the server starts with settings that differ from the file (for example a profile built in the cell instead of loaded), a warning box with the same button appears on every tab, because the next save would overwrite the file. |
 | **Unlock** | The same `$X` button, always available (not while a job runs). |
 | **Pen height** | Shows the current Z. Pick a step (0.05, 0.1, 0.25, 0.5 or 1) and use **Lower / Raise** to nudge the pen; **Save this as UP / DOWN** stores the current height in the profile (and in `save_path` if given). **Pen settle time** is the pause after every pen move (`profile.pen_settle_s`); **Draw 10 mm test line** lowers the pen and draws a short line along +X so you can tune the down height and settle time. If marks come out as dots, the pen is moving before it has landed: raise the settle time. |
-| **Leveling (height map)** | Draws tick ladders on a grid, takes your readings, and saves `profile.z_map`. **Check height map** redraws them at the map's heights and adds the leftover error to the map; see [Leveling](#leveling-a-height-map-for-an-uneven-bed). With a map on, **Pen down** and the test line use the height for the current spot, and **Save this as DOWN** stores that height less the spot's offset. |
 | **Jog** | Move X/Y by 1, 5, 10 or 50 mm (the pen must be up). |
 | **Start delay** | Seconds to count down before an outline, registration marks or a plot starts; STOP cancels the countdown. |
 | **Rotation** | For an SVG, turns the drawing 0 / 90 / 180 / 270° **clockwise**, the same as turning the paper. The preview, the plot, the registration marks and the paper-size readout all follow. If the rotated page doesn't fit `bed_size_mm`, plotting is refused before anything moves. Resets when you load another file. |
@@ -602,20 +611,20 @@ If one pen-down height marks too lightly in some places and drags in others, the
 
 1. Load a **dry-erase pen**, put the pen at your origin mark and **set zero**. The map is in zero's
    coordinates, so always zero at the same marked spot.
-2. On **Advanced → Leveling**, pick a grid (5 × 4 is a good start on A1) and the area. The area
+2. On the **Height map** tab, in **Draw**, pick a grid (5 × 4 is a good start on A1) and the area. The area
    defaults to `bed_size_mm`, or to the paper size if the bed size isn't set. Then press **Draw leveling ladders**.
 3. At each grid point there is a row of ticks, each pressing a little harder than the one before
    (lightest on the left). The long tick is your saved DOWN height. Count from the long tick to the **first tick
    with a solid line** (right +, left −) and type the counts into the grid on the page. The grid
    is laid out as you see the board, with Y+ at the top. If a ladder has no solid tick, enter a
    count past its end (for example 6 with 5 ticks a side), or redraw with a bigger **Tick step**.
-4. **Save height map**, then wipe the board.
-5. **Check it:** press **Check height map**. That draws the ladders again on the map's own points,
+4. **Save height map**, then wipe the board. The page switches to **View** and shows the map.
+5. **Check it:** in **Check**, press **Draw check ladders**. That draws the ladders again on the map's own points,
    each long tick at the map's height there, so where the map is right the ladder reads 0. Enter
    the counts and press **Add readings to the height map**: each count is the error left at that point,
    and it is added to the map. Repeat until every ladder reads about the same. That fixes a misread
-   ladder or a map that over- or under-corrects without starting over. (The grid settings above are
-   ignored for a check; **Ticks each side** and **Tick step** still apply, and a smaller step gives a finer check.)
+   ladder or a map that over- or under-corrects without starting over. A check uses the map's own
+   grid; its **Ticks each side** and **Tick step** (0.05 by default, finer than a first map) are its own.
 
 Drawing the ordinary ladders again starts from scratch: they ignore the current map, and saving
 replaces it.

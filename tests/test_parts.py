@@ -41,6 +41,27 @@ def test_estimate_counts_pen_lifts():
     assert settled["seconds"] - plain["seconds"] == pytest.approx(10 * 2 * 0.5)
 
 
+def _settled(remote):
+    """The state once the background job has worked out the parts."""
+    remote._plot_parts()
+    return remote.call("/api/state")[1]
+
+
+def test_state_never_waits_for_the_parts(remote, tmp_path):
+    import threading
+    path = tmp_path / "dashes.svg"
+    with open(path, "w") as f:
+        vp.write_svg(f, _dashes(300), page_size=vp.convert_page_size("a4"))
+    remote.set_file(str(path))
+    remote.profile.max_paths_per_part = 100
+    with remote._parts_lock:  # as if a big file were still being optimized
+        state = remote.call("/api/state")[1]
+        assert state["parts_pending"] and state["parts"] == [] and state["plot_minutes"] is None
+        assert [t for t in threading.enumerate() if t.name == "plot-parts"]
+    state = _settled(remote)
+    assert not state["parts_pending"] and len(state["parts"]) == 3
+
+
 def _pen_downs(lines):
     return sum(l == "G00 Z6" for l in lines)
 
@@ -52,7 +73,8 @@ def test_remote_plots_a_long_file_in_parts(remote, tmp_path):
     remote.set_file(str(path))
     assert remote.call("/api/state")[1]["parts"] == []  # no splitting by default
     assert remote.call("/api/max_paths", {"n": 50})[0] == 409
-    state = remote.call("/api/max_paths", {"n": 100})[1]
+    remote.call("/api/max_paths", {"n": 100})
+    state = _settled(remote)
     assert pu.MachineProfile.load(remote.save_path).max_paths_per_part == 100
     assert [p["paths"] for p in state["parts"]] == [100, 100, 100] and state["part"] == 0
 
@@ -86,9 +108,10 @@ def test_changing_the_layer_starts_parts_over(remote, tmp_path):
         vp.write_svg(f, _dashes(250, layers=(1, 2)), page_size=vp.convert_page_size("a4"))
     remote.set_file(str(path))
     remote.call("/api/max_paths", {"n": 100})
-    assert len(remote.call("/api/state")[1]["parts"]) == 3  # layer 1: 250 paths
+    assert len(_settled(remote)["parts"]) == 3  # layer 1: 250 paths
     remote.call("/api/part", {"part": 2})
-    state = remote.call("/api/layer", {"layer": "all"})[1]
+    remote.call("/api/layer", {"layer": "all"})
+    state = _settled(remote)
     assert len(state["parts"]) == 5 and state["part"] == 0  # 500 paths, a fresh start
 
 
