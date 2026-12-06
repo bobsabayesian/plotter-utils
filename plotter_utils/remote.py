@@ -18,7 +18,7 @@ import vpype
 
 from .config import MachineProfile
 from .compose import cards_outline_document, cards_registration_document, compose_cards
-from .drawing import (bounding_box_document, document_to_svg_text, page_size_label, page_size_string,
+from .drawing import (bounding_box_document, document_to_png, document_to_svg_text, page_size_label, page_size_string,
                       registration_ticks_svg, rotate_document, svg_page_size_mm, write_svg)
 from .gcode import document_to_gcode, estimate_plot
 from .gcode_sender import GrblError, GrblStopped, connect, read_gcode
@@ -100,6 +100,11 @@ class RemoteControl:
         self.layers = []         # LayerSummary list for the loaded SVG
         self.layer_sel = "all"   # a layer id, or "all"
         self.layers_done = set()  # layer ids plotted since the file was loaded
+        self._doc_cache = None   # (file key, parsed Document): parsing a big SVG takes seconds
+        self._doc_lock = threading.Lock()
+        self._previews = collections.OrderedDict()  # preview key -> PNG bytes, most recent last
+        self._preview_lock = threading.Lock()
+        self._prerender_gen = 0  # bumped to stop an outdated background prerender
         self._load_layers()
         self.requests = collections.deque(maxlen=50)  # recent (time, client ip, path, user agent)
         self.cancel = threading.Event()
@@ -293,6 +298,7 @@ class RemoteControl:
         self.paper = self._paper_from_file()
         self.layers_done = set()
         self._parts = None  # the same path may hold new content
+        self._doc_cache = None
         self._load_layers()
         self.message = f"File set: {os.path.basename(path)}"
 
@@ -332,9 +338,10 @@ class RemoteControl:
         so a stray tap doesn't draw every color with one pen."""
         self.layers = []
         if self.file and self.file.lower().endswith(".svg"):
-            self.layers = layer_summaries(read_document(self.file), self.profile.pens)
+            self.layers = layer_summaries(self._source_document(), self.profile.pens)
         self.layer_sel = self.layers[0].id if len(self.layers) > 1 else "all"
         self._measure_art()
+        self._prerender()
 
     def _measure_art(self):
         """Caches the size of the drawn paths (all layers, rotated), so polling the state stays cheap."""
@@ -367,6 +374,52 @@ class RemoteControl:
         vpype.write_svg(buf, doc, page_size=doc.page_size)
         return self._with_card_boxes(buf.getvalue().encode())
 
+    PREVIEW_CACHE = 24  # PNG previews kept (each is tens to hundreds of KB)
+
+    def preview_png(self, layer="all", part=None):
+        """
+        PNG bytes for the page preview, like preview_svg but drawn once on the Pi and cached:
+        a browser shows an image of a 100,000-path file at once, where the SVG takes it seconds.
+        Raises KeyError for an unknown layer or part.
+        """
+        boxes = tuple((p.x_mm, p.y_mm, p.width_mm, p.height_mm) for p in self.placements)
+        if part is not None:
+            parts = self._plot_parts() if layer == self.layer_sel else None
+            if not parts or not 0 <= part < len(parts["docs"]):
+                raise KeyError(part)
+            key = (self._file_key(), parts["key"], part, boxes)
+        else:
+            key = (self._file_key(), layer, self.rotation, boxes)
+        with self._preview_lock:
+            if key in self._previews:
+                self._previews.move_to_end(key)
+                return self._previews[key]
+            doc = parts["docs"][part] if part is not None else self._view_document(layer)
+            png = document_to_png(doc, boxes_mm=boxes)
+            self._previews[key] = png
+            while len(self._previews) > self.PREVIEW_CACHE:
+                self._previews.popitem(last=False)
+            return png
+
+    def _prerender(self):
+        """Draws the previews for the whole file and each layer in the background, so a tap
+        on a layer shows it at once. A newer call (another file or rotation) stops this one."""
+        if not (self.file and self.file.lower().endswith(".svg")):
+            return
+        self._prerender_gen += 1
+        gen = self._prerender_gen
+        todo = ["all"] + [l.id for l in self.layers] if len(self.layers) > 1 else ["all"]
+
+        def run():
+            for layer in todo:
+                if gen != self._prerender_gen:
+                    return
+                try:
+                    self.preview_png(layer)
+                except Exception:  # the file changed under us; the page will ask again
+                    return
+        threading.Thread(target=run, daemon=True, name="preview-prerender").start()
+
     def _with_card_boxes(self, svg):
         """For a batch, draws a dashed box around every card so the layout is visible in the preview."""
         if not self.placements:
@@ -379,10 +432,24 @@ class RemoteControl:
         head, _, tail = svg.rpartition(b"</svg>")
         return head + f"<g>{rects}</g>".encode() + b"</svg>" + tail
 
+    def _file_key(self):
+        """Identifies the loaded file's content: a changed file gets a new key."""
+        st = os.stat(self.file)
+        return (self.file, st.st_mtime_ns, st.st_size)
+
+    def _source_document(self):
+        """The loaded SVG, parsed once and kept until the file changes. Callers must not modify
+        it: _view_document hands out rotated copies."""
+        key = self._file_key()
+        with self._doc_lock:
+            if self._doc_cache is None or self._doc_cache[0] != key:
+                self._doc_cache = (key, read_document(self.file))
+            return self._doc_cache[1]
+
     def _view_document(self, layer):
-        """The loaded SVG as it will plot: just `layer` (or all), then rotated.
+        """The loaded SVG as it will plot: just `layer` (or all), then rotated (always a copy).
         Raises KeyError for an unknown layer."""
-        doc = read_document(self.file)
+        doc = self._source_document()
         if layer != "all" and self.layers:
             doc = extract_layer(doc, layer)
         return rotate_document(doc, self.rotation)
@@ -400,6 +467,7 @@ class RemoteControl:
         self.rotation = degrees
         self.paper = self._paper_from_file()
         self._measure_art()
+        self._prerender()
         self.message = f"Rotated {degrees}° clockwise." if degrees else "Not rotated."
 
     def select_layer(self, layer):
@@ -794,6 +862,16 @@ class RemoteControl:
                     except (KeyError, ValueError, RemoteError):
                         return self._send(404, {"error": "no such layer or part"})
                     return self._send(200, svg, "image/svg+xml")
+                if path == "/api/preview.png" and remote.file and remote.file.lower().endswith(".svg"):
+                    q = parse_qs(urlparse(self.path).query)
+                    layer = (q.get("layer") or ["all"])[0]
+                    part = (q.get("part") or [None])[0]
+                    try:
+                        png = remote.preview_png("all" if layer == "all" else int(layer),
+                                                 None if part is None else int(part))
+                    except (KeyError, ValueError, RemoteError):
+                        return self._send(404, {"error": "no such layer or part"})
+                    return self._send(200, png, "image/png")
                 self._send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -1156,7 +1234,7 @@ function render(s){S=s;
   $('rotinfo').textContent=s.rotation?'Drawing and registration marks are turned '+s.rotation+'° to match the paper.':'';
   const np=(s.parts||[]).length,part=np>1?'&part='+s.part:'';
   const pk=s.has_preview?s.file+'|'+s.layer+'|'+s.rotation+'|'+np+part:'';
-  if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/file.svg?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+part+'&k='+Date.now()}
+  if(pk&&pk!==previewKey){previewKey=pk;$('prev').src='/api/preview.png?token='+T+'&layer='+encodeURIComponent(s.layer)+'&rot='+s.rotation+part+'&k='+Date.now()}
   for(const b of document.querySelectorAll('button:not(#stop):not(nav.tabs button)'))b.disabled=!!s.busy;
   const fmt=m=>m?m[0].toFixed(1)+' × '+m[1].toFixed(1)+' mm ('+(m[0]/25.4).toFixed(1)+' × '+(m[1]/25.4).toFixed(1)+' in)':'unknown';
   $('outlinebox').hidden=!s.has_preview;$('nooutline').hidden=!!s.has_preview;

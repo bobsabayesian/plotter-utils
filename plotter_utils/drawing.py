@@ -5,6 +5,7 @@ __all__ = [
     "registration_ticks_document", "write_svg", "write_registration_ticks",
     "preview_svg", "generate_registration_ticks", "print_paper_sizes",
     "svg_page_size_mm", "page_size_label", "page_size_string", "registration_ticks_svg", "rotate_document", "bounding_box_document", "document_to_svg_text", "corner_tick_lines",
+    "document_to_png",
 ]
 
 # ==============================================================================
@@ -187,6 +188,84 @@ def document_to_svg_text(document):
     buf = io.StringIO()
     vpype.write_svg(buf, document, page_size=document.page_size)
     return buf.getvalue()
+
+
+def _sample_segments(starts, ends, spacing):
+    """Points every `spacing` along each segment (complex arrays), ends included, and each
+    point's distance from its segment's start."""
+    import numpy as np
+    d = np.abs(ends - starts)
+    n = (d // spacing).astype(np.int64) + 1
+    seg = np.repeat(np.arange(len(starts)), n)
+    k = np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n)
+    t = k / np.maximum(n - 1, 1)[seg]
+    return starts[seg] + (ends - starts)[seg] * t, t * d[seg]
+
+
+def _stamp(img, pts, color, radius):
+    """Paints a disc of `radius` px at every point (complex, in pixels)."""
+    import numpy as np
+    h, w, _ = img.shape
+    xi, yi = np.rint(pts.real).astype(np.int64), np.rint(pts.imag).astype(np.int64)
+    flat = np.unique(yi * (w + 64) + xi)  # one stamp per pixel (+64 keeps off-page points apart)
+    yi, xi = np.divmod(flat, w + 64)
+    r = int(np.ceil(radius))
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= radius * radius:
+                x, y = xi + dx, yi + dy
+                ok = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+                img[y[ok], x[ok]] = color
+
+
+def _png_bytes(img):
+    """An RGB uint8 array as PNG bytes (no imaging library needed)."""
+    import struct
+    import zlib
+
+    import numpy as np
+    h, w, _ = img.shape
+    raw = np.concatenate([np.zeros((h, 1), np.uint8), img.reshape(h, w * 3)], axis=1).tobytes()
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def document_to_png(document, long_side_px=1600, pen_width_mm=0.4, boxes_mm=()):
+    """
+    A vpype.Document drawn as a PNG image (bytes): white paper, each layer in its color,
+    later layers on top, the long side `long_side_px` pixels. Lines are drawn as wide as
+    the layer's pen width (else pen_width_mm), at least 2 px across so they show; a path
+    that starts and ends on one point is a dot. boxes_mm, (x, y, width, height) in mm,
+    are drawn as grey dashed rectangles (the cards of a batch).
+
+    Much lighter than SVG for a browser to show when a file has tens of thousands of paths.
+    Needs only numpy, which vpype already uses.
+    """
+    import numpy as np
+    w, h = document.page_size
+    scale = long_side_px / max(w, h)
+    img = np.full((max(1, round(h * scale)), max(1, round(w * scale)), 3), 255, np.uint8)
+    mm = vpype.convert_length("1mm")
+    for lid in sorted(document.layers):
+        lc = document.layers[lid]
+        lines = [line for line in lc if len(line)]
+        if not lines:
+            continue
+        color = lc.property(vpype.METADATA_FIELD_COLOR)
+        rgb = (color.red, color.green, color.blue) if color is not None else (0, 0, 0)
+        pen = lc.property(vpype.METADATA_FIELD_PEN_WIDTH) or pen_width_mm * mm
+        starts = np.concatenate([line[:-1] if len(line) > 1 else line for line in lines]) * scale
+        ends = np.concatenate([line[1:] if len(line) > 1 else line for line in lines]) * scale
+        pts, _ = _sample_segments(starts, ends, 0.7)
+        _stamp(img, pts, rgb, max(1.0, float(pen) * scale / 2))
+    for x, y, bw, bh in boxes_mm:
+        c = np.array([x, x + bw, x + bw, x, x]) * mm * scale + 1j * np.array([y, y, y + bh, y + bh, y]) * mm * scale
+        pts, dist = _sample_segments(c[:-1], c[1:], 1.0)
+        _stamp(img, pts[(dist % 14) < 8], (136, 136, 136), 1.0)
+    return _png_bytes(img)
 
 
 def bounding_box_document(document, which="page"):

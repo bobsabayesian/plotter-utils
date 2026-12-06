@@ -72,3 +72,10 @@ def test_check_height_map_from_the_page(remote, page):
     page.click("#savelevel")
     page.wait_for_function("document.getElementById('msg').textContent.includes('checks out')")
     assert page.errors == []
+
+
+def test_preview_is_an_image(remote, page):
+    page.goto(f"http://127.0.0.1:{remote.port}/?token={remote.token}")
+    page.wait_for_function("document.getElementById('prev').complete && document.getElementById('prev').naturalWidth > 0")
+    assert "/api/preview.png" in page.get_attribute("#prev", "src")
+    assert page.errors == []

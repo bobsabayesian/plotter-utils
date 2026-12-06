@@ -261,6 +261,7 @@ the user only through `ctx.frontend.message(text)` / `ctx.frontend.preview(svg_p
 | `registration_ticks_svg(size, tick_length)` | The same marks as SVG text, in memory (the remote page plots this; no file is written). |
 | `write_svg(document, filename)` | Save a Document as SVG at its page size. |
 | `write_registration_ticks(size, tick_length, filename)` | Ticks straight to a file. |
+| `document_to_png(doc, long_side_px=1600, pen_width_mm=0.4, boxes_mm=())` | Any Document drawn as PNG bytes: white paper, each layer in its color, lines as wide as the pen (at least 2 px), single-point paths as dots, optional dashed boxes. Needs only numpy. |
 | `preview_svg(filename)` | *(notebook)* show an SVG inline. |
 | `generate_registration_ticks(...)` | *(notebook)* write ticks and print a confirmation. |
 | `print_paper_sizes()` | *(notebook)* print the guide. |
@@ -555,7 +556,7 @@ The page has two tabs (it remembers the one you used last), and **STOP** is alwa
 |---|---|
 | **Pen** | Large **Pen up / Pen down** buttons that go to the stored heights; the one the pen is at is highlighted. |
 | **Zero** | **Set zero here** (`G92 X0 Y0`) and **Go to zero**, which returns the raised pen to that point in a straight line. The status card shows an estimated position from zero. |
-| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. With **Split long plots** set, a plot with more paths is shown as numbered parts under the layers: **Plot** draws the selected part, the preview shows only that part at its place on the page, a finished part gets a ✓, and the selection moves to the next part (same pen, no re-zeroing). The layer is marked done once every part is. The Plot button shows the estimated time, including pen lifts. |
+| **Plot** | For an SVG, lists its layers as tappable rows (color swatch, pen to load, path count, and a "done" mark once plotted), plus a preview of the selected layer at its place on the page. **Plot** draws the selected layer (optimized, unless `optimize=False`); "All layers" draws everything with whatever pen is loaded. When a layer finishes the list advances to the next and the status says which pen to swap in. A raw `.gcode` file is sent as is. A note appears if a rotation or start delay (set on Advanced) is in effect. With **Split long plots** set, a plot with more paths is shown as numbered parts under the layers: **Plot** draws the selected part, the preview shows only that part at its place on the page, a finished part gets a ✓, and the selection moves to the next part (same pen, no re-zeroing). The layer is marked done once every part is. The Plot button shows the estimated time, including pen lifts. The preview is a PNG drawn on the Pi (whole file and every layer in the background as soon as a file is loaded or rotated, parts when first shown), so even a stipple file with 100,000+ paths shows at once; the file is parsed once and kept until it changes. |
 | **Machine locked** | Appears only when the controller needs unlocking: after STOP mid-move or an alarm, or when it refuses a move with `error:9`. Sends `$X` after a confirmation. Position stays unknown, so set zero again afterwards. |
 
 **Advanced tab:**
@@ -890,6 +891,7 @@ tests/
   test_leveling.py  height map, ladders, G-code following the map, the remote flow
   test_parts.py     splitting plots into parts, the lift-aware estimate, the remote part picker
   test_page.py      the page's JavaScript in headless Chromium (skipped without Playwright)
+  test_preview.py   PNG previews: lines, dots, card boxes, the remote's cache
 deploy/
   plotter-agent.service  systemd unit for the agent
 pyproject.toml      packaging (core = pyserial; extras: full, test)
