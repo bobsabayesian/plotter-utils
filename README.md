@@ -223,8 +223,9 @@ core directly.
 **vpype `Document`.** The in-memory form of artwork: layers of polylines in CSS pixels (96 per inch)
 plus a page size. All geometry passes through it. Convert with `vpype.convert_length("1mm")`.
 
-**Layer = pen.** Each SVG layer's stroke color is matched to the nearest pen in
-`MachineProfile.pens` (RGB distance). With `group_by_pen=True`, layers that map to the same pen are
+**Layer = pen.** Each SVG layer gets a pen from `MachineProfile.pens`: the one its label names
+("Pen 6: Grey Micron" -> Grey), else the nearest by color (hue for colored inks, lightness for
+black and grey). Layers keep the file's order, even when two share a label. With `group_by_pen=True`, layers that map to the same pen are
 merged into one file so each pen is loaded once and the paths are optimized together.
 
 **Job / Step.** A Job is `[Step(action, params), …]`, plain data, JSON round-trippable.
@@ -272,8 +273,8 @@ Custom page sizes are `"WIDTHxHEIGHT[unit]"` with no spaces; units `in, cm, mm, 
 
 | Name | Description |
 |---|---|
-| `read_document(svg)` | Multi-layer SVG -> `Document` (curves flattened to 0.1 mm, transforms applied). |
-| `match_pen(rgb, pens=None)` | Nearest pen name; `"Unassigned"` for no color. |
+| `read_document(svg)` | Multi-layer SVG (path or text stream) -> `Document` (curves flattened to 0.1 mm, transforms applied). Each top-level group is its own layer, numbered 1, 2, 3… in file order and named by its label, so a pen used in two separate runs gives two layers, plotted in the file's order. (vpype alone numbers layers by the digits in their labels, which merges groups with the same label.) Shapes outside any group are layer 1. |
+| `match_pen(rgb, pens=None, name=None)` | The pen for a layer: the one its label names (`"Pen 3: Blue (0.5 mm)"` -> Blue; grey = gray), else the closest color, by hue for colored inks (a dark blue is Blue, not Grey) and by lightness for black and grey. `"Unassigned"` for neither. |
 | `layer_summaries(doc, pens=None)` / `extract_layer(doc, layer_id)` | Describe a Document's layers (`id`, `name`, `pen`, `hex_color`, `paths`) / get a one-layer copy. The remote page's picker uses these. |
 | `split_layers(svg, output_dir="layerfile", pens=None, group_by_pen=False, rotate=0)` | One SVG per layer (or per pen). Returns `LayerInfo(index, name, pen, hex_color, filename)` list. |
 
