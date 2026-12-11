@@ -50,34 +50,6 @@ drives the notebook stepper today and a GUI later.
 
 ---
 
-## Status and honesty box
-
-Most of this was developed **before the plotter arrived**, and is tested against a simulated GRBL
-serial port (a pty that answers `ok`) and generated artwork. The tablet remote page has since been
-used on a real iDraw: pen up/down and height calibration, jog, zero, layer selection and plotting
-all work. Rows below that don't say so are **still unverified on hardware**.
-
-| Item | Status |
-|---|---|
-| Remote page: pen up/down, nudge and save heights, jog, zero, layers, plot | **Used on a real iDraw**; works |
-| SVG splitting, G-code generation, optimization, job JSON, runner | Tested (see `tests/`) |
-| Serial streaming against a simulated controller | Tested |
-| Leveling height map (tick ladders, Z following the bed) | Tested in simulation; **not yet tried on the real iDraw** |
-| Notebook widget stepper | Constructed only; buttons not exercised |
-| Real iDraw firmware is GRBL | Reported by third-party listings, **unconfirmed** |
-| Pen lift = `G00 Z<0-9>`, 0 up / 6 down | From the iDraw **H A3** reference project; **unverified on A1** |
-| Y direction (`invert_y`) | **Unverified**; test with a small asymmetric shape |
-| Bed size / travel limits | **Unknown**; bounds checking is off until `bed_size_mm` is set |
-| `?` status query and buffered streaming on this firmware | **Untested** (`buffered=False` is the safe fallback) |
-| G-code agent on a Pi Zero + `RemoteConnection` | Tested against a fake board (including as a separate process); **not yet on a real Zero** |
-| Laser use | Raw G-code streaming only; no laser-aware tooling yet |
-| Python 3.11 on the Pi | Not yet tried (developed on 3.14 with vpype 1.9) |
-
-Treat your first real session as commissioning, not production. The
-[checklist](#first-connection-checklist) is written for that.
-
----
-
 ## Install
 
 On the Pi (or anywhere), use a virtual environment. Prefer **Python 3.11 or 3.12**: current vpype
